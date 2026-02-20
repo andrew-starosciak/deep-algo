@@ -3,7 +3,7 @@
 //! Uses the Gamma API to discover 15-minute Up/Down binary markets
 //! that are not available through the CLOB API.
 
-use crate::models::{Coin, GammaEvent, Market};
+use crate::models::{Coin, GammaEvent, Market, MarketDuration};
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -90,45 +90,57 @@ impl GammaClient {
         Ok(body)
     }
 
-    /// Calculates the 15-minute window timestamp for a given time.
+    // ========================================================================
+    // Duration-parameterized methods (work for both 5m and 15m markets)
+    // ========================================================================
+
+    /// Calculates the window timestamp for a given time and duration.
     ///
-    /// Returns the start of the current 15-minute window as Unix timestamp.
-    /// Formula: `timestamp = (unix_time / 900) * 900`
+    /// Returns the start of the current window as Unix timestamp.
+    /// Formula: `timestamp = (unix_time / window_secs) * window_secs`
     #[must_use]
-    pub fn calculate_window_timestamp(time: DateTime<Utc>) -> i64 {
+    pub fn calculate_window_timestamp_for(time: DateTime<Utc>, duration: MarketDuration) -> i64 {
         let unix_time = time.timestamp();
-        (unix_time / 900) * 900
+        let secs = duration.window_secs();
+        (unix_time / secs) * secs
     }
 
-    /// Generates the event slug for a coin and timestamp.
+    /// Generates the event slug for a coin, timestamp, and duration.
     ///
-    /// Format: `{coin}-updown-15m-{timestamp}`
+    /// Format: `{coin}-updown-{duration_label}-{timestamp}`
     #[must_use]
-    pub fn generate_event_slug(coin: Coin, window_timestamp: i64) -> String {
-        format!("{}-updown-15m-{}", coin.slug_prefix(), window_timestamp)
+    pub fn generate_event_slug_for(
+        coin: Coin,
+        window_timestamp: i64,
+        duration: MarketDuration,
+    ) -> String {
+        format!(
+            "{}-updown-{}-{}",
+            coin.slug_prefix(),
+            duration.slug_label(),
+            window_timestamp
+        )
     }
 
-    /// Gets the 15-minute market event for a specific coin and time.
-    ///
-    /// # Arguments
-    /// * `coin` - The coin (btc, eth, sol, xrp)
-    /// * `time` - The time to get the market for (will be aligned to 15-min window)
-    ///
-    /// # Returns
-    /// The event containing the market(s), or an error if not found.
-    pub async fn get_15min_event(&self, coin: Coin, time: DateTime<Utc>) -> Result<GammaEvent> {
-        let window_timestamp = Self::calculate_window_timestamp(time);
-        let slug = Self::generate_event_slug(coin, window_timestamp);
+    /// Gets the market event for a specific coin, time, and duration.
+    pub async fn get_event(
+        &self,
+        coin: Coin,
+        time: DateTime<Utc>,
+        duration: MarketDuration,
+    ) -> Result<GammaEvent> {
+        let window_timestamp = Self::calculate_window_timestamp_for(time, duration);
+        let slug = Self::generate_event_slug_for(coin, window_timestamp, duration);
         let path = format!("/events?slug={}", slug);
 
         tracing::debug!(
             coin = coin.slug_prefix(),
+            duration = %duration,
             window_timestamp = window_timestamp,
             slug = %slug,
-            "Fetching 15-min market event"
+            "Fetching market event"
         );
 
-        // API returns an array of events
         let events: Vec<GammaEvent> = self.get(&path).await?;
 
         events
@@ -137,12 +149,14 @@ impl GammaClient {
             .ok_or_else(|| anyhow!("No event found for slug: {}", slug))
     }
 
-    /// Gets the current 15-minute market for a coin.
-    ///
-    /// Convenience method that uses the current time.
-    pub async fn get_current_15min_market(&self, coin: Coin) -> Result<Market> {
+    /// Gets the current market for a coin and duration.
+    pub async fn get_current_market(
+        &self,
+        coin: Coin,
+        duration: MarketDuration,
+    ) -> Result<Market> {
         let now = Utc::now();
-        let event = self.get_15min_event(coin, now).await?;
+        let event = self.get_event(coin, now, duration).await?;
 
         event
             .markets
@@ -152,10 +166,199 @@ impl GammaClient {
             .ok_or_else(|| anyhow!("No valid market in event"))
     }
 
-    /// Gets current 15-minute markets for all supported coins.
+    /// Gets the outcome of a resolved market for a given duration.
+    pub async fn get_market_outcome_for(
+        &self,
+        coin: Coin,
+        window_end: DateTime<Utc>,
+        duration: MarketDuration,
+    ) -> Result<Option<String>> {
+        let window_secs = duration.window_secs();
+        let window_timestamp = Self::calculate_window_timestamp_for(
+            window_end - chrono::Duration::seconds(window_secs),
+            duration,
+        );
+        let slug = Self::generate_event_slug_for(coin, window_timestamp, duration);
+        let path = format!("/events?slug={}", slug);
+
+        tracing::debug!(
+            coin = coin.slug_prefix(),
+            duration = %duration,
+            window_timestamp = window_timestamp,
+            slug = %slug,
+            "Fetching resolved market outcome"
+        );
+
+        let events: Vec<GammaEvent> = match self.get(&path).await {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::debug!(error = %e, "Failed to fetch event for outcome");
+                return Ok(None);
+            }
+        };
+
+        let event = match events.into_iter().next() {
+            Some(e) => e,
+            None => {
+                tracing::debug!(slug = %slug, "No event found for outcome");
+                return Ok(None);
+            }
+        };
+
+        for gamma_market in &event.markets {
+            if let Some(market) = gamma_market.to_market() {
+                for token in &market.tokens {
+                    if let Some(is_winner) = token.winner {
+                        if is_winner {
+                            let outcome = token.outcome.to_uppercase();
+                            tracing::info!(
+                                coin = coin.slug_prefix(),
+                                duration = %duration,
+                                outcome = %outcome,
+                                token_id = %token.token_id,
+                                "Got market outcome from Gamma API (token winner)"
+                            );
+                            return Ok(Some(outcome));
+                        }
+                    }
+                }
+            }
+
+            if let Some((up_price, down_price)) = gamma_market.parse_outcome_prices() {
+                if up_price == Decimal::ONE && down_price == Decimal::ZERO {
+                    return Ok(Some("UP".to_string()));
+                } else if up_price == Decimal::ZERO && down_price == Decimal::ONE {
+                    return Ok(Some("DOWN".to_string()));
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Gets markets for specific coins and duration.
+    pub async fn get_markets_for_coins_with_duration(
+        &self,
+        coins: &[Coin],
+        duration: MarketDuration,
+    ) -> Vec<Market> {
+        let futures: Vec<_> = coins
+            .iter()
+            .map(|coin| async move {
+                match self.get_current_market(*coin, duration).await {
+                    Ok(market) => Some(market),
+                    Err(e) => {
+                        tracing::warn!(
+                            coin = coin.slug_prefix(),
+                            duration = %duration,
+                            error = %e,
+                            "Failed to fetch market"
+                        );
+                        None
+                    }
+                }
+            })
+            .collect();
+
+        futures_util::future::join_all(futures)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// Gets market outcome using relaxed thresholds for a given duration.
+    pub async fn get_market_outcome_relaxed_for(
+        &self,
+        coin: Coin,
+        window_end: DateTime<Utc>,
+        duration: MarketDuration,
+    ) -> Result<Option<String>> {
+        let window_secs = duration.window_secs();
+        let window_timestamp = Self::calculate_window_timestamp_for(
+            window_end - chrono::Duration::seconds(window_secs),
+            duration,
+        );
+        let slug = Self::generate_event_slug_for(coin, window_timestamp, duration);
+        let path = format!("/events?slug={}", slug);
+
+        let events: Vec<GammaEvent> = match self.get(&path).await {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::debug!(error = %e, "Failed to fetch event for relaxed outcome");
+                return Ok(None);
+            }
+        };
+
+        let event = match events.into_iter().next() {
+            Some(e) => e,
+            None => return Ok(None),
+        };
+
+        let threshold_high = dec!(0.90);
+        let threshold_low = dec!(0.10);
+
+        for gamma_market in &event.markets {
+            if let Some((up_price, down_price)) = gamma_market.parse_outcome_prices() {
+                if up_price >= threshold_high && down_price <= threshold_low {
+                    tracing::info!(
+                        coin = coin.slug_prefix(),
+                        duration = %duration,
+                        outcome = "UP",
+                        up_price = %up_price,
+                        down_price = %down_price,
+                        "Got market outcome from Gamma API (relaxed threshold)"
+                    );
+                    return Ok(Some("UP".to_string()));
+                } else if down_price >= threshold_high && up_price <= threshold_low {
+                    tracing::info!(
+                        coin = coin.slug_prefix(),
+                        duration = %duration,
+                        outcome = "DOWN",
+                        up_price = %up_price,
+                        down_price = %down_price,
+                        "Got market outcome from Gamma API (relaxed threshold)"
+                    );
+                    return Ok(Some("DOWN".to_string()));
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    // ========================================================================
+    // 15-minute convenience wrappers (backwards-compatible)
+    // ========================================================================
+
+    /// Calculates the 15-minute window timestamp for a given time.
     ///
-    /// Returns a vector of markets, one for each coin that has an active market.
-    /// Markets that fail to fetch are logged and skipped.
+    /// Returns the start of the current 15-minute window as Unix timestamp.
+    /// Formula: `timestamp = (unix_time / 900) * 900`
+    #[must_use]
+    pub fn calculate_window_timestamp(time: DateTime<Utc>) -> i64 {
+        Self::calculate_window_timestamp_for(time, MarketDuration::FifteenMin)
+    }
+
+    /// Generates the event slug for a coin and timestamp (15-minute).
+    ///
+    /// Format: `{coin}-updown-15m-{timestamp}`
+    #[must_use]
+    pub fn generate_event_slug(coin: Coin, window_timestamp: i64) -> String {
+        Self::generate_event_slug_for(coin, window_timestamp, MarketDuration::FifteenMin)
+    }
+
+    /// Gets the 15-minute market event for a specific coin and time.
+    pub async fn get_15min_event(&self, coin: Coin, time: DateTime<Utc>) -> Result<GammaEvent> {
+        self.get_event(coin, time, MarketDuration::FifteenMin).await
+    }
+
+    /// Gets the current 15-minute market for a coin.
+    pub async fn get_current_15min_market(&self, coin: Coin) -> Result<Market> {
+        self.get_current_market(coin, MarketDuration::FifteenMin).await
+    }
+
+    /// Gets current 15-minute markets for all supported coins.
     pub async fn get_all_current_15min_markets(&self) -> Vec<Market> {
         let mut markets = Vec::new();
 
@@ -186,7 +389,6 @@ impl GammaClient {
 
     /// Gets 15-minute markets for specific coins only.
     pub async fn get_15min_markets_for_coins(&self, coins: &[Coin]) -> Vec<Market> {
-        // Fetch all coins concurrently to avoid sequential HTTP latency
         let futures: Vec<_> = coins
             .iter()
             .map(|coin| async move {
@@ -212,100 +414,16 @@ impl GammaClient {
     }
 
     /// Gets the outcome of a resolved 15-minute market.
-    ///
-    /// Returns the winning direction ("UP" or "DOWN") for the specified coin and window.
-    /// Returns None if the market hasn't resolved yet.
-    ///
-    /// # Arguments
-    /// * `coin` - The coin (btc, eth, sol, xrp)
-    /// * `window_end` - The end time of the 15-minute window
     pub async fn get_market_outcome(
         &self,
         coin: Coin,
         window_end: DateTime<Utc>,
     ) -> Result<Option<String>> {
-        // Calculate the window start timestamp (window_end - 15 minutes, rounded to window boundary)
-        let window_timestamp =
-            Self::calculate_window_timestamp(window_end - chrono::Duration::minutes(15));
-        let slug = Self::generate_event_slug(coin, window_timestamp);
-        let path = format!("/events?slug={}", slug);
-
-        tracing::debug!(
-            coin = coin.slug_prefix(),
-            window_timestamp = window_timestamp,
-            slug = %slug,
-            "Fetching resolved market outcome"
-        );
-
-        let events: Vec<GammaEvent> = match self.get(&path).await {
-            Ok(e) => e,
-            Err(e) => {
-                tracing::debug!(error = %e, "Failed to fetch event for outcome");
-                return Ok(None);
-            }
-        };
-
-        let event = match events.into_iter().next() {
-            Some(e) => e,
-            None => {
-                tracing::debug!(slug = %slug, "No event found for outcome");
-                return Ok(None);
-            }
-        };
-
-        // Look for a market with resolved tokens or resolved outcome prices
-        for gamma_market in &event.markets {
-            if let Some(market) = gamma_market.to_market() {
-                // Check if tokens have winner field set (works for live/recently resolved)
-                for token in &market.tokens {
-                    if let Some(is_winner) = token.winner {
-                        if is_winner {
-                            let outcome = token.outcome.to_uppercase();
-                            tracing::info!(
-                                coin = coin.slug_prefix(),
-                                outcome = %outcome,
-                                token_id = %token.token_id,
-                                "Got market outcome from Gamma API (token winner)"
-                            );
-                            return Ok(Some(outcome));
-                        }
-                    }
-                }
-            }
-
-            // Fallback: check outcomePrices for resolved markets where tokens is null.
-            // Resolved markets have outcomePrices like ["1","0"] (Up won) or ["0","1"] (Down won).
-            if let Some((up_price, down_price)) = gamma_market.parse_outcome_prices() {
-                if up_price == Decimal::ONE && down_price == Decimal::ZERO {
-                    tracing::info!(
-                        coin = coin.slug_prefix(),
-                        outcome = "UP",
-                        "Got market outcome from Gamma API (outcomePrices)"
-                    );
-                    return Ok(Some("UP".to_string()));
-                } else if up_price == Decimal::ZERO && down_price == Decimal::ONE {
-                    tracing::info!(
-                        coin = coin.slug_prefix(),
-                        outcome = "DOWN",
-                        "Got market outcome from Gamma API (outcomePrices)"
-                    );
-                    return Ok(Some("DOWN".to_string()));
-                }
-                // Prices are neither 0/1 nor 1/0 — market not yet resolved
-            }
-        }
-
-        // Market exists but not yet resolved
-        tracing::debug!(slug = %slug, "Market not yet resolved");
-        Ok(None)
+        self.get_market_outcome_for(coin, window_end, MarketDuration::FifteenMin)
+            .await
     }
 
     /// Gets market outcome using relaxed thresholds for stuck settlements.
-    ///
-    /// Accepts outcomePrices where one side is >= 0.90 and the other is <= 0.10,
-    /// rather than requiring exact 1.0/0.0. This handles cases where the Gamma API
-    /// reports near-resolved prices (e.g. "0.95"/"0.05") for some time before
-    /// switching to the final "1"/"0".
     pub async fn get_market_outcome_relaxed(
         &self,
         coin: Coin,
@@ -360,9 +478,6 @@ impl GammaClient {
     }
 
     /// Gets outcomes for multiple coins at once.
-    ///
-    /// Returns a map of coin -> outcome ("UP" or "DOWN").
-    /// Coins without resolved outcomes are not included.
     pub async fn get_market_outcomes(
         &self,
         coins: &[Coin],
@@ -389,6 +504,7 @@ impl Default for GammaClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::MarketDuration;
     use chrono::TimeZone;
     use rust_decimal_macros::dec;
     use wiremock::matchers::{method, path, query_param};
@@ -607,6 +723,101 @@ mod tests {
 
         // Should get 2 markets (BTC and ETH only)
         assert_eq!(markets.len(), 2);
+    }
+
+    // ========== Duration-parameterized tests ==========
+
+    #[test]
+    fn test_calculate_window_timestamp_for_5m() {
+        // 2026-01-31 12:03:00 UTC - mid 5-min window
+        let time = Utc.with_ymd_and_hms(2026, 1, 31, 12, 3, 0).unwrap();
+        let ts = GammaClient::calculate_window_timestamp_for(time, MarketDuration::FiveMin);
+        assert_eq!(ts % 300, 0);
+
+        // Should round down to 12:00:00
+        let expected = Utc.with_ymd_and_hms(2026, 1, 31, 12, 0, 0).unwrap();
+        assert_eq!(ts, expected.timestamp());
+    }
+
+    #[test]
+    fn test_calculate_window_timestamp_for_5m_aligned() {
+        // 2026-01-31 12:05:00 UTC - exactly on boundary
+        let time = Utc.with_ymd_and_hms(2026, 1, 31, 12, 5, 0).unwrap();
+        let ts = GammaClient::calculate_window_timestamp_for(time, MarketDuration::FiveMin);
+        assert_eq!(ts, time.timestamp());
+    }
+
+    #[test]
+    fn test_calculate_window_timestamp_for_15m_matches_legacy() {
+        let time = Utc.with_ymd_and_hms(2026, 1, 31, 12, 7, 30).unwrap();
+        let legacy = GammaClient::calculate_window_timestamp(time);
+        let parameterized =
+            GammaClient::calculate_window_timestamp_for(time, MarketDuration::FifteenMin);
+        assert_eq!(legacy, parameterized);
+    }
+
+    #[test]
+    fn test_generate_event_slug_for_5m() {
+        let ts = 1769860800;
+        assert_eq!(
+            GammaClient::generate_event_slug_for(Coin::Btc, ts, MarketDuration::FiveMin),
+            "btc-updown-5m-1769860800"
+        );
+        assert_eq!(
+            GammaClient::generate_event_slug_for(Coin::Sol, ts, MarketDuration::FiveMin),
+            "sol-updown-5m-1769860800"
+        );
+    }
+
+    #[test]
+    fn test_generate_event_slug_for_15m_matches_legacy() {
+        let ts = 1769860800;
+        let legacy = GammaClient::generate_event_slug(Coin::Btc, ts);
+        let parameterized =
+            GammaClient::generate_event_slug_for(Coin::Btc, ts, MarketDuration::FifteenMin);
+        assert_eq!(legacy, parameterized);
+    }
+
+    #[tokio::test]
+    async fn test_get_event_5m() {
+        let mock_server = MockServer::start().await;
+
+        let time = Utc.with_ymd_and_hms(2026, 1, 31, 12, 2, 0).unwrap();
+        let expected_ts =
+            GammaClient::calculate_window_timestamp_for(time, MarketDuration::FiveMin);
+        let expected_slug = format!("btc-updown-5m-{}", expected_ts);
+
+        Mock::given(method("GET"))
+            .and(path("/events"))
+            .and(query_param("slug", &expected_slug))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "slug": expected_slug,
+                    "title": "BTC 5-min Up/Down",
+                    "markets": [{
+                        "conditionId": "0x5min123",
+                        "outcomePrices": "[\"0.48\", \"0.52\"]",
+                        "clobTokenIds": "[\"token1\", \"token2\"]",
+                        "liquidity": "5000.00",
+                        "endDate": "2026-01-31T12:05:00Z",
+                        "question": "Will BTC go up? (5m)",
+                        "active": true
+                    }]
+                }
+            ])))
+            .mount(&mock_server)
+            .await;
+
+        let client = GammaClient::new().with_base_url(mock_server.uri());
+
+        let event = client
+            .get_event(Coin::Btc, time, MarketDuration::FiveMin)
+            .await
+            .unwrap();
+
+        assert_eq!(event.slug, expected_slug);
+        assert_eq!(event.markets.len(), 1);
+        assert_eq!(event.markets[0].condition_id, "0x5min123");
     }
 
     #[tokio::test]

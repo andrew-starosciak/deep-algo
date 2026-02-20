@@ -21,7 +21,7 @@ use crate::arbitrage::directional_runner::DirectionalRunnerStats;
 use crate::arbitrage::execution::{
     ExecutionError, OrderParams, OrderStatus, PolymarketExecutor,
 };
-use crate::models::Coin;
+use crate::models::{Coin, MarketDuration};
 use crate::GammaClient;
 use algo_trade_data::chainlink::ChainlinkWindowTracker;
 use chrono::{DateTime, Utc};
@@ -109,6 +109,9 @@ pub struct DirectionalExecutorConfig {
     /// Maximum price to pay for an entry (hard cap on slippage + retries).
     /// Orders above this price are skipped entirely.
     pub max_entry_price: Decimal,
+
+    /// Market duration for settlement window calculations (default: 15m).
+    pub market_duration: MarketDuration,
 }
 
 impl Default for DirectionalExecutorConfig {
@@ -128,6 +131,7 @@ impl Default for DirectionalExecutorConfig {
             buy_slippage: dec!(0.05),
             max_retries: 1,
             max_entry_price: dec!(0.85),
+            market_duration: MarketDuration::FifteenMin,
         }
     }
 }
@@ -852,10 +856,10 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
         let mut to_persist: Vec<(String, bool, Decimal)> = Vec::new();
 
         for (i, trade) in self.pending_settlements.iter_mut().enumerate() {
-            let window_start = crate::arbitrage::reference_tracker::ReferenceTracker::window_start_for_time(
-                trade.signal_timestamp.timestamp_millis(),
-            );
-            let window_end = window_start + 15 * 60 * 1000;
+            let window_duration_ms = self.config.market_duration.window_secs() * 1000;
+            let signal_ms = trade.signal_timestamp.timestamp_millis();
+            let window_start = (signal_ms / window_duration_ms) * window_duration_ms;
+            let window_end = window_start + window_duration_ms;
             let trade_age_ms = now_ms - window_end;
 
             // Window hasn't closed yet
@@ -902,7 +906,7 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
                 let coin = Coin::from_slug(&trade.coin);
 
                 if let (Some(window_dt), Some(coin)) = (window_end_dt, coin) {
-                    match self.gamma_client.get_market_outcome(coin, window_dt).await {
+                    match self.gamma_client.get_market_outcome_for(coin, window_dt, self.config.market_duration).await {
                         Ok(Some(outcome)) => {
                             let won = match trade.direction {
                                 Direction::Up => outcome == "UP",
@@ -1003,7 +1007,7 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
 
                     if let (Some(window_dt), Some(coin)) = (window_end_dt, coin) {
                         if let Ok(Some(outcome)) =
-                            self.gamma_client.get_market_outcome_relaxed(coin, window_dt).await
+                            self.gamma_client.get_market_outcome_relaxed_for(coin, window_dt, self.config.market_duration).await
                         {
                             let won = match trade.direction {
                                 Direction::Up => outcome == "UP",

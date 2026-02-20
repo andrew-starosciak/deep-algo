@@ -30,7 +30,8 @@
 #
 # Services:
 #   collector                Data collection (orderbook, funding, CLOB, settlements)
-#   timing                   CLOB first-move timing strategy
+#   timing                   CLOB first-move timing strategy (15m)
+#   timing-5m                CLOB first-move timing strategy (5m)
 #   cross-market             Cross-market correlation arbitrage
 #   directional              Single-leg directional trading
 #
@@ -83,8 +84,9 @@ DUMPS_DIR="$PROJECT_ROOT/data/aws-dumps"
 
 # Format: NAME|PID_FILE|LOG_FILE|PROCESS_PATTERN|CLI_CMD|DEFAULT_ARGS
 declare -A SERVICES
-SERVICES[collector]="collector|/tmp/collector.pid|/tmp/collector.log|algo-trade collect-signals|collect-signals|--duration 365d --coins btc,eth,sol,xrp --sources all --signals"
-SERVICES[timing]="clob-timing|/tmp/clob-timing.pid|/tmp/clob-timing.log|algo-trade clob-timing|clob-timing|--mode live --duration 24h --coins btc,eth,sol,xrp --min-displacement 0.15 --bet-size 5 --exclude-hours 4,9,14 --max-position 20 --max-trades-per-window 4 --verbose --persist"
+SERVICES[collector]="collector|/tmp/collector.pid|/tmp/collector.log|algo-trade collect-signals|collect-signals|--duration 365d --coins btc,eth,sol,xrp --sources all --signals --durations 5m,15m"
+SERVICES[timing]="clob-timing|/tmp/clob-timing.pid|/tmp/clob-timing.log|algo-trade clob-timing|clob-timing|--market-duration 15m --mode live --duration 24h --coins btc,eth,sol,xrp --min-displacement 0.15 --bet-size 5 --exclude-hours 4,9,14 --max-position 20 --max-trades-per-window 4 --verbose --persist"
+SERVICES[timing-5m]="clob-timing-5m|/tmp/clob-timing-5m.pid|/tmp/clob-timing-5m.log|algo-trade clob-timing --market-duration 5m|clob-timing|--market-duration 5m --mode live --duration 24h --coins btc,eth,sol,xrp --min-displacement 0.10 --bet-size 5 --observation-delay 15 --observation-end 60 --exclude-hours 4,9,14 --max-position 20 --max-trades-per-window 4 --verbose --persist"
 SERVICES[cross-market]="cross-market-auto|/tmp/cross_market_auto.pid|/tmp/cross_market_auto.log|algo-trade cross-market-auto|cross-market-auto|--mode paper --duration 1h --pair all --persist --verbose"
 SERVICES[directional]="directional|/tmp/directional.pid|/tmp/directional.log|algo-trade directional-auto|directional-auto|--mode paper --duration 1h --coins btc,eth,sol,xrp --persist"
 
@@ -457,8 +459,8 @@ cmd_redeploy() {
     info "Redeployed to $PUBLIC_IP"
     echo ""
 
-    # Restart collector and timing (the persistent services)
-    for svc in collector timing; do
+    # Restart collector and timing services (the persistent services)
+    for svc in collector timing timing-5m; do
         info "Starting $svc..."
         ec2_start "$(_svc_name "$svc")" "$(_svc_pid "$svc")" "$(_svc_log "$svc")" "$(_svc_cmd "$svc")" "$(_svc_args "$svc")"
     done
@@ -540,7 +542,7 @@ export PGPASSWORD="algo_trade_local"
 DB_ARGS="-h localhost -U algo -d algo_trade"
 '
 
-    for svc in collector timing cross-market directional; do
+    for svc in collector timing timing-5m cross-market directional; do
         [[ -z "${SERVICES[$svc]:-}" ]] && continue
         local pid_file log_file pattern
         pid_file=$(_svc_pid "$svc")
@@ -639,7 +641,7 @@ echo "MEM_AVAIL:$mem_free"
         esac
     done <<< "$raw_output"
 
-    for svc in collector timing cross-market directional; do
+    for svc in collector timing timing-5m cross-market directional; do
         local status="${svc_data["${svc}_status"]:-unknown}"
         local pid="${svc_data["${svc}_pid"]:-}"
         local uptime="${svc_data["${svc}_uptime"]:-}"
@@ -1013,7 +1015,7 @@ cmd_local() {
 
     if [[ -z "$svc" ]]; then
         error "Usage: polymarket.sh local <service> [opts]"
-        echo "Services: collector, timing, cross-market, directional"
+        echo "Services: collector, timing, timing-5m, cross-market, directional"
         exit 1
     fi
 
@@ -1094,7 +1096,8 @@ case "$subcmd" in
         echo ""
         echo "Services:"
         echo "  collector                Data collection (orderbook, funding, CLOB, settlements)"
-        echo "  timing                   CLOB first-move timing strategy"
+        echo "  timing                   CLOB first-move timing strategy (15m)"
+        echo "  timing-5m                CLOB first-move timing strategy (5m)"
         echo "  cross-market             Cross-market correlation arbitrage"
         echo "  directional              Single-leg directional trading"
         echo ""

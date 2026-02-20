@@ -251,6 +251,7 @@ pub async fn run(args: DirectionalAutoArgs) -> Result<()> {
         max_retries: 1,
         max_entry_price: Decimal::from_str(&format!("{:.2}", args.max_entry_price))
             .unwrap_or(dec!(0.85)),
+        market_duration: algo_trade_polymarket::models::MarketDuration::FifteenMin,
     };
 
     // Create DataService when --signals or --raw-persist is enabled

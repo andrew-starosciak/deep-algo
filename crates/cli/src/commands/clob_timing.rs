@@ -23,7 +23,7 @@ use algo_trade_polymarket::arbitrage::{
     HardLimits, LiveExecutor, LiveExecutorConfig, PaperExecutor, PaperExecutorConfig,
     PolymarketExecutor,
 };
-use algo_trade_polymarket::models::Coin;
+use algo_trade_polymarket::models::{Coin, MarketDuration};
 use algo_trade_polymarket::GammaClient;
 use anyhow::Result;
 use clap::Args;
@@ -42,6 +42,10 @@ use super::directional_auto::ExecutionMode;
 /// Arguments for the clob-timing command.
 #[derive(Args, Debug)]
 pub struct ClobTimingArgs {
+    /// Market duration: "5m" or "15m" (default: 15m).
+    #[arg(long, default_value = "15m")]
+    pub market_duration: String,
+
     /// Execution mode: paper (default) or live.
     #[arg(long, default_value = "paper")]
     pub mode: String,
@@ -62,17 +66,20 @@ pub struct ClobTimingArgs {
     #[arg(long, default_value = "0.25")]
     pub kelly_fraction: f64,
 
-    /// Seconds into window to start checking (default: 150 = 2.5 min).
-    #[arg(long, default_value = "150")]
-    pub observation_delay: u64,
+    /// Seconds into window to start checking.
+    /// Default: 150 (2.5 min) for 15m, 15 for 5m.
+    #[arg(long)]
+    pub observation_delay: Option<u64>,
 
-    /// Seconds into window to stop checking (default: 300 = 5 min).
-    #[arg(long, default_value = "300")]
-    pub observation_end: u64,
+    /// Seconds into window to stop checking.
+    /// Default: 300 (5 min) for 15m, 60 for 5m.
+    #[arg(long)]
+    pub observation_end: Option<u64>,
 
-    /// Minimum CLOB displacement from 0.50 (default: 0.15).
-    #[arg(long, default_value = "0.15")]
-    pub min_displacement: f64,
+    /// Minimum CLOB displacement from 0.50.
+    /// Default: 0.15 for 15m, 0.10 for 5m.
+    #[arg(long)]
+    pub min_displacement: Option<f64>,
 
     /// Maximum entry price (default: 0.85).
     #[arg(long, default_value = "0.85")]
@@ -112,6 +119,12 @@ pub struct ClobTimingArgs {
 }
 
 impl ClobTimingArgs {
+    /// Parses the market duration.
+    pub fn parsed_market_duration(&self) -> Result<MarketDuration> {
+        MarketDuration::from_str(&self.market_duration)
+            .ok_or_else(|| anyhow::anyhow!("Invalid market duration '{}'. Use '5m' or '15m'", self.market_duration))
+    }
+
     /// Parses the execution mode.
     pub fn execution_mode(&self) -> Result<ExecutionMode> {
         ExecutionMode::from_str(&self.mode).map_err(|e| anyhow::anyhow!(e))
@@ -148,6 +161,7 @@ impl ClobTimingArgs {
 
 /// Runs the clob-timing command.
 pub async fn run(args: ClobTimingArgs) -> Result<()> {
+    let market_duration = args.parsed_market_duration()?;
     let mode = args.execution_mode()?;
     let duration = args.parsed_duration()?;
     let coins = args.parsed_coins();
@@ -155,6 +169,12 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
     if coins.is_empty() {
         anyhow::bail!("No valid coins specified. Use --coins btc,eth,sol,xrp");
     }
+
+    // Apply duration-specific defaults when user didn't explicitly set values
+    let is_5m = market_duration == MarketDuration::FiveMin;
+    let observation_delay = args.observation_delay.unwrap_or(if is_5m { 15 } else { 150 });
+    let observation_end = args.observation_end.unwrap_or(if is_5m { 60 } else { 300 });
+    let min_displacement = args.min_displacement.unwrap_or(if is_5m { 0.10 } else { 0.15 });
 
     // Connect to database if persistence is enabled
     let db_pool = if args.persist {
@@ -173,12 +193,13 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
     let excluded_hours = args.parsed_exclude_hours();
 
     info!(
+        market_duration = %market_duration,
         mode = ?mode,
         coins = ?coins.iter().map(|c| c.slug_prefix()).collect::<Vec<_>>(),
         duration = ?duration,
-        observation_delay = args.observation_delay,
-        observation_end = args.observation_end,
-        min_displacement = args.min_displacement,
+        observation_delay = observation_delay,
+        observation_end = observation_end,
+        min_displacement = min_displacement,
         excluded_hours = ?excluded_hours,
         "Starting CLOB timing strategy"
     );
@@ -186,9 +207,10 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
     // Build runner config
     let runner_config = ClobTimingConfig {
         coins: coins.clone(),
-        observation_start_secs: args.observation_delay,
-        observation_end_secs: args.observation_end,
-        min_displacement: Decimal::from_str(&format!("{:.2}", args.min_displacement))
+        market_duration,
+        observation_start_secs: observation_delay,
+        observation_end_secs: observation_end,
+        min_displacement: Decimal::from_str(&format!("{:.2}", min_displacement))
             .unwrap_or(dec!(0.15)),
         max_entry_price: Decimal::from_str(&format!("{:.2}", args.max_entry_price))
             .unwrap_or(dec!(0.65)),
@@ -216,6 +238,7 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
         max_retries: 1,
         max_entry_price: Decimal::from_str(&format!("{:.2}", args.max_entry_price))
             .unwrap_or(dec!(0.85)),
+        market_duration,
     };
 
     // Create runner
@@ -257,10 +280,10 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
             // Try to query the taker fee rate from the CLOB API to confirm.
             // If it fails, we already have the correct defaults above.
             let gamma = GammaClient::new();
-            let probe_markets = gamma.get_15min_markets_for_coins(&coins).await;
+            let probe_markets = gamma.get_markets_for_coins_with_duration(&coins, market_duration).await;
             if let Some(token) = probe_markets.first().and_then(|m| m.up_token()) {
                 if let Err(e) = live_executor.configure_fee_rate(&token.token_id).await {
-                    info!("Fee rate API unavailable, using default 1000 bps for 15-min crypto");
+                    info!("Fee rate API unavailable, using default 1000 bps for {} crypto", market_duration);
                     tracing::debug!(error = %e, "Fee rate query detail");
                 }
             }
@@ -295,11 +318,12 @@ async fn run_with_executor<E: PolymarketExecutor + 'static>(
     session_id: Option<String>,
     mode: String,
 ) -> Result<()> {
+    let duration_label = config.market_duration.slug_label().to_uppercase();
     let mut dir_executor = match db_pool {
         Some(pool) => DirectionalExecutor::with_persistence(executor, config, pool, session_id, mode),
         None => DirectionalExecutor::new(executor, config),
     };
-    dir_executor.set_dashboard_title("CLOB First-Move Timing Strategy");
+    dir_executor.set_dashboard_title(&format!("CLOB {} First-Move Timing Strategy", duration_label));
     dir_executor.set_clob_timing_stats(runner_stats);
     let executor_stop = dir_executor.stop_handle();
 

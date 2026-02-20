@@ -21,7 +21,7 @@
 //! ```
 
 use crate::arbitrage::directional_detector::{Direction, DirectionalSignal};
-use crate::models::Coin;
+use crate::models::{Coin, MarketDuration};
 use crate::GammaClient;
 use chrono::{Timelike, Utc};
 use nonzero_ext::nonzero;
@@ -58,6 +58,8 @@ pub enum ClobTimingRunnerError {
 pub struct ClobTimingConfig {
     /// Coins to monitor.
     pub coins: Vec<Coin>,
+    /// Market duration (5m or 15m). Default: 15m.
+    pub market_duration: MarketDuration,
     /// Seconds into window to START checking for displacement (default: 150 = 2.5 min).
     pub observation_start_secs: u64,
     /// Seconds into window to STOP checking (default: 300 = 5 min).
@@ -80,6 +82,7 @@ impl Default for ClobTimingConfig {
     fn default() -> Self {
         Self {
             coins: vec![Coin::Btc, Coin::Eth],
+            market_duration: MarketDuration::FifteenMin,
             observation_start_secs: 150,
             observation_end_secs: 300,
             min_displacement: dec!(0.15),
@@ -88,6 +91,23 @@ impl Default for ClobTimingConfig {
             gamma_rate_limit: 30,
             signal_buffer_size: 100,
             excluded_hours_utc: vec![4, 9, 21, 22, 23],
+        }
+    }
+}
+
+impl ClobTimingConfig {
+    /// Returns a config tuned for 5-minute markets.
+    ///
+    /// 5m windows have faster price discovery (15-60s vs 150-300s for 15m),
+    /// so the observation window and displacement threshold are adjusted.
+    #[must_use]
+    pub fn for_5min() -> Self {
+        Self {
+            market_duration: MarketDuration::FiveMin,
+            observation_start_secs: 15,
+            observation_end_secs: 60,
+            min_displacement: dec!(0.10),
+            ..Default::default()
         }
     }
 }
@@ -185,7 +205,9 @@ impl ClobTimingRunner {
             ));
         }
 
+        let duration_label = self.config.market_duration.slug_label();
         info!(
+            duration = duration_label,
             coins = ?self.config.coins.iter().map(|c| c.slug_prefix()).collect::<Vec<_>>(),
             obs_start = self.config.observation_start_secs,
             obs_end = self.config.observation_end_secs,
@@ -216,13 +238,16 @@ impl ClobTimingRunner {
 
             let now = Utc::now();
             let now_ms = now.timestamp_millis();
-            let window_start_ms = window_start_for_timestamp(now_ms);
+            let window_duration_ms = self.config.market_duration.window_secs() * 1000;
+            let window_start_ms = window_start_for_timestamp(now_ms, window_duration_ms);
 
             // Detect new window
             if current_window_start_ms != Some(window_start_ms) {
+                let duration_label = self.config.market_duration.slug_label();
                 info!(
                     window_start = window_start_ms,
-                    "New 15-minute window, discovering markets"
+                    duration = duration_label,
+                    "New {} window, discovering markets", duration_label
                 );
 
                 match self.discover_markets().await {
@@ -285,16 +310,19 @@ impl ClobTimingRunner {
         }
     }
 
-    /// Discovers current 15-minute markets for configured coins.
+    /// Discovers current markets for configured coins and duration.
     async fn discover_markets(&self) -> Result<Vec<CoinWindowState>, ClobTimingRunnerError> {
         let markets = self
             .gamma_client
-            .get_15min_markets_for_coins(&self.config.coins)
+            .get_markets_for_coins_with_duration(
+                &self.config.coins,
+                self.config.market_duration,
+            )
             .await;
 
         if markets.is_empty() {
             return Err(ClobTimingRunnerError::Api(
-                "No 15-minute markets found".to_string(),
+                format!("No {} markets found", self.config.market_duration),
             ));
         }
 
@@ -361,7 +389,7 @@ impl ClobTimingRunner {
         let coins: Vec<Coin> = coin_states.iter().map(|s| s.coin).collect();
         let markets = self
             .gamma_client
-            .get_15min_markets_for_coins(&coins)
+            .get_markets_for_coins_with_duration(&coins, self.config.market_duration)
             .await;
 
         // Build a lookup from coin -> (up_price, down_price)
@@ -476,14 +504,16 @@ impl ClobTimingRunner {
                 timestamp,
             };
 
+            let duration_label = self.config.market_duration.slug_label();
             info!(
                 coin = signal.coin,
+                duration = duration_label,
                 direction = %signal.direction,
                 displacement = %displacement,
                 win_prob = format!("{:.3}", win_probability),
                 edge = format!("{:.4}", estimated_edge),
                 entry_price = %entry_price,
-                "CLOB TIMING SIGNAL"
+                "CLOB TIMING SIGNAL ({})", duration_label
             );
 
             state.signal_emitted = true;
@@ -508,9 +538,8 @@ impl ClobTimingRunner {
     }
 }
 
-/// Calculates the start of the current 15-minute window for a given timestamp.
-fn window_start_for_timestamp(timestamp_ms: i64) -> i64 {
-    let window_duration_ms: i64 = 15 * 60 * 1000;
+/// Calculates the start of the current window for a given timestamp and duration.
+fn window_start_for_timestamp(timestamp_ms: i64, window_duration_ms: i64) -> i64 {
     (timestamp_ms / window_duration_ms) * window_duration_ms
 }
 
@@ -558,12 +587,25 @@ mod tests {
     fn test_config_default() {
         let config = ClobTimingConfig::default();
         assert_eq!(config.coins.len(), 2);
+        assert_eq!(config.market_duration, MarketDuration::FifteenMin);
         assert_eq!(config.observation_start_secs, 150);
         assert_eq!(config.observation_end_secs, 300);
         assert_eq!(config.min_displacement, dec!(0.15));
         assert_eq!(config.max_entry_price, dec!(0.85));
         assert_eq!(config.poll_interval_secs, 5);
         assert_eq!(config.excluded_hours_utc, vec![4, 9, 21, 22, 23]);
+    }
+
+    #[test]
+    fn test_config_for_5min() {
+        let config = ClobTimingConfig::for_5min();
+        assert_eq!(config.market_duration, MarketDuration::FiveMin);
+        assert_eq!(config.observation_start_secs, 15);
+        assert_eq!(config.observation_end_secs, 60);
+        assert_eq!(config.min_displacement, dec!(0.10));
+        // Other fields inherit default
+        assert_eq!(config.max_entry_price, dec!(0.85));
+        assert_eq!(config.poll_interval_secs, 5);
     }
 
     #[test]
@@ -614,7 +656,8 @@ mod tests {
     fn test_window_start_at_boundary() {
         // Exactly at a 15-min boundary
         let ts = 15 * 60 * 1000; // 15 min in ms
-        assert_eq!(window_start_for_timestamp(ts), ts);
+        let window_15m = 15 * 60 * 1000;
+        assert_eq!(window_start_for_timestamp(ts, window_15m), ts);
     }
 
     #[test]
@@ -622,14 +665,32 @@ mod tests {
         // 7.5 minutes into a window starting at 15 min
         let window_start = 15 * 60 * 1000_i64;
         let ts = window_start + 7 * 60 * 1000 + 30 * 1000;
-        assert_eq!(window_start_for_timestamp(ts), window_start);
+        let window_15m = 15 * 60 * 1000;
+        assert_eq!(window_start_for_timestamp(ts, window_15m), window_start);
     }
 
     #[test]
     fn test_window_start_just_before_boundary() {
         // 1ms before the 30-min boundary
         let ts = 30 * 60 * 1000 - 1;
-        assert_eq!(window_start_for_timestamp(ts), 15 * 60 * 1000);
+        let window_15m = 15 * 60 * 1000;
+        assert_eq!(window_start_for_timestamp(ts, window_15m), 15 * 60 * 1000);
+    }
+
+    #[test]
+    fn test_window_start_5min() {
+        let window_5m = 5 * 60 * 1000;
+        // Exactly at a 5-min boundary
+        let ts = 5 * 60 * 1000;
+        assert_eq!(window_start_for_timestamp(ts, window_5m), ts);
+
+        // 2.5 minutes into a 5-min window
+        let ts = 5 * 60 * 1000 + 150_000;
+        assert_eq!(window_start_for_timestamp(ts, window_5m), 5 * 60 * 1000);
+
+        // Just before next 5-min boundary
+        let ts = 10 * 60 * 1000 - 1;
+        assert_eq!(window_start_for_timestamp(ts, window_5m), 5 * 60 * 1000);
     }
 
     // =========================================================================
