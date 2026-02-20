@@ -23,6 +23,21 @@ logger = logging.getLogger(__name__)
 TIMEZONE = "America/New_York"
 
 
+def _classify_thesis_outcome(result) -> tuple[str, str | None]:
+    """Classify a workflow result into (status, rejection_reason)."""
+    if not result.aborted:
+        return "approved", None
+
+    step = result.abort_step or ""
+    error = result.abort_error
+
+    if step in ("evaluate", "critique"):
+        return "filtered", error or f"Did not pass {step} gate"
+    if step == "verify":
+        return "rejected", error or "Risk verification failed"
+    return "filtered", error or f"Aborted at {step}"
+
+
 class WorkflowScheduler:
     """Schedule and run workflows + position management on cron triggers."""
 
@@ -214,9 +229,13 @@ class WorkflowScheduler:
             logger.exception("Workflow failed for %s", ticker)
             return
 
+        if result is None:
+            logger.info("Workflow returned None for %s", ticker)
+            return
+
         # Persist research summary (valuable even if later gates fail)
         try:
-            research_output = result.step_outputs.get("research") if result else None
+            research_output = result.step_outputs.get("research")
             if research_output is not None:
                 await self.db.save_research_summary(
                     run_id=result.run_id, ticker=ticker, mode="premarket",
@@ -226,18 +245,32 @@ class WorkflowScheduler:
         except Exception:
             logger.warning("Failed to save research summary for %s", ticker, exc_info=True)
 
-        if result is None:
-            logger.info("Workflow aborted for %s (did not pass gates)", ticker)
+        # Save thesis regardless of outcome (filtered, rejected, or approved)
+        thesis = result.step_outputs.get("critique") or result.step_outputs.get("evaluate")
+        if isinstance(thesis, Thesis):
+            status, reason = _classify_thesis_outcome(result)
+            try:
+                thesis_id = await self.db.save_thesis(
+                    result.run_id, thesis.model_dump(),
+                    status=status, rejection_reason=reason,
+                )
+                logger.info("Thesis #%d saved for %s (status=%s)", thesis_id, ticker, status)
+            except Exception:
+                logger.exception("Failed to save thesis for %s", ticker)
+                return
+        else:
+            logger.info("No thesis produced for %s", ticker)
+            return
+
+        if result.aborted:
+            logger.info("Workflow aborted for %s (did not pass gates, status=%s)", ticker, status)
             return
 
         # Save recommendation if thesis passed risk verification
-        # Prefer critic-adjusted thesis over raw analyst thesis
-        thesis = result.step_outputs.get("critique") or result.step_outputs.get("evaluate")
         verification = result.step_outputs.get("verify")
 
         if (
-            not isinstance(thesis, Thesis)
-            or not isinstance(verification, RiskVerification)
+            not isinstance(verification, RiskVerification)
             or not verification.approved
         ):
             logger.info("No actionable recommendation for %s", ticker)
@@ -264,7 +297,6 @@ class WorkflowScheduler:
             equity = account.net_liquidation
             position_size_usd = verification.position_size_pct * equity / Decimal("100")
 
-            thesis_id = await self.db.save_thesis(result.run_id, thesis.model_dump())
             rec_data = {
                 "contract": thesis.recommended_contract.model_dump(),
                 "position_size_pct": str(verification.position_size_pct),

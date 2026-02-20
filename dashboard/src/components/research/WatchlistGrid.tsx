@@ -70,18 +70,37 @@ export default function WatchlistGrid() {
                   ? ("loss" as const)
                   : ("neutral" as const);
 
+            const isDenied =
+              thesis.status === "filtered" || thesis.status === "rejected";
+            const statusVariant =
+              thesis.status === "rejected"
+                ? ("loss" as const)
+                : ("neutral" as const);
+
             return (
               <Link
                 key={item.ticker}
                 href={`/research?ticker=${item.ticker}`}
               >
-                <Card className="hover:bg-bg-hover cursor-pointer transition-colors">
+                <Card
+                  className={`hover:bg-bg-hover cursor-pointer transition-colors${isDenied ? " opacity-70" : ""}`}
+                >
                   {/* Header */}
                   <div className="flex items-center justify-between mb-3">
                     <div className="flex items-center gap-3">
                       <span className="text-xl font-bold">{item.ticker}</span>
                       <Badge label={thesis.direction} variant={dirVariant} />
                       <Badge label={item.sector} variant="accent" />
+                      {thesis.status && thesis.status !== "approved" && (
+                        <Badge
+                          label={
+                            thesis.status === "filtered"
+                              ? "Filtered"
+                              : "Rejected"
+                          }
+                          variant={statusVariant}
+                        />
+                      )}
                     </div>
                     <div className="text-xs text-text-secondary">
                       {formatDate(thesis.created_at)}

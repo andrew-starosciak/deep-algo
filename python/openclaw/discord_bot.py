@@ -662,11 +662,25 @@ class DiscordBot:
             result = await self._engine.run(workflow, ResearchRequest(ticker=ticker))
 
             if result is None:
-                await channel.send(f"Analysis for **{ticker}** — no actionable opportunity found.")
+                await channel.send(f"Analysis for **{ticker}** — workflow produced no result.")
                 return
 
             # Prefer critic-adjusted thesis over raw analyst thesis
             thesis = result.step_outputs.get("critique") or result.step_outputs.get("evaluate")
+
+            # Save thesis regardless of outcome
+            thesis_id = None
+            if isinstance(thesis, Thesis) and self._db:
+                from openclaw.scheduler import _classify_thesis_outcome
+                status, reason = _classify_thesis_outcome(result)
+                try:
+                    thesis_id = await self._db.save_thesis(
+                        result.run_id, thesis.model_dump(),
+                        status=status, rejection_reason=reason,
+                    )
+                except Exception:
+                    logger.exception("Failed to save thesis for %s", ticker)
+
             if not isinstance(thesis, Thesis):
                 await channel.send(f"Analysis for **{ticker}** — did not pass evaluation gate.")
                 return
@@ -675,7 +689,8 @@ class DiscordBot:
 
             # Programmatic contract selection using real IB data
             if (
-                isinstance(verification, RiskVerification)
+                not result.aborted
+                and isinstance(verification, RiskVerification)
                 and verification.approved
                 and self._position_manager
                 and thesis.recommended_contract is None
@@ -701,22 +716,28 @@ class DiscordBot:
             embed = discord.Embed(title=f"Analysis: {ticker}", color=color)
             embed.add_field(name="Direction", value=thesis.direction.capitalize(), inline=True)
             embed.add_field(name="Score", value=f"{thesis.scores.overall}/10", inline=True)
+            if result.aborted:
+                embed.add_field(name="Status", value=f"Filtered ({result.abort_step})", inline=True)
             if thesis.recommended_contract:
                 embed.add_field(name="Contract", value=str(thesis.recommended_contract), inline=False)
             if thesis.thesis_text:
                 embed.add_field(name="Thesis", value=thesis.thesis_text[:1024], inline=False)
             await channel.send(embed=embed)
 
+            if result.aborted:
+                return
+
             # Save recommendation if all gates passed
             if (
                 not isinstance(verification, RiskVerification)
                 or not verification.approved
                 or thesis.recommended_contract is None
+                or thesis_id is None
             ):
                 return
 
-            rec_id = await self._save_recommendation(
-                result, thesis, verification, ticker
+            rec_id = await self._save_recommendation_with_id(
+                result, thesis, verification, ticker, thesis_id
             )
             if rec_id is None:
                 return
@@ -740,15 +761,13 @@ class DiscordBot:
             logger.exception("!analyze failed for %s", ticker)
             await channel.send(f"Analysis for **{ticker}** failed: {e}")
 
-    async def _save_recommendation(
-        self, result, thesis, verification, ticker: str
+    async def _save_recommendation_with_id(
+        self, result, thesis, verification, ticker: str, thesis_id: int
     ) -> int | None:
-        """Save a recommendation to DB. Returns rec_id or None on failure."""
+        """Save a recommendation to DB using a pre-saved thesis_id. Returns rec_id or None."""
         from decimal import Decimal
 
         try:
-            # Contract already validated by ContractSelector — no pre-validation needed
-
             # Get equity from IB if position manager is available
             equity = Decimal("200000")
             if self._position_manager:
@@ -763,7 +782,6 @@ class DiscordBot:
 
             position_size_usd = verification.position_size_pct * equity / Decimal("100")
 
-            thesis_id = await self._db.save_thesis(result.run_id, thesis.model_dump())
             rec_data = {
                 "contract": thesis.recommended_contract.model_dump(),
                 "position_size_pct": str(verification.position_size_pct),
@@ -962,7 +980,7 @@ class DiscordBot:
                            "technical_alignment": 7, "catalyst_clarity": 7, "risk_reward_ratio": 2.0},
                 "supporting_evidence": [f"Stock price: ${stock_price:.2f}"],
                 "risks": ["This is a test trade"],
-            })
+            }, status="approved")
 
             rec_data = {
                 "contract": {

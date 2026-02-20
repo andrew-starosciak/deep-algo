@@ -14,10 +14,11 @@ router = APIRouter(prefix="/api", tags=["research"], dependencies=[Depends(verif
 async def list_theses(
     request: Request,
     ticker: str | None = None,
+    status: str | None = None,
     limit: int = Query(default=50, ge=1, le=500),
 ):
     db = request.app.state.db
-    rows = await db.get_theses(ticker=ticker, limit=limit)
+    rows = await db.get_theses(ticker=ticker, status=status, limit=limit)
     return {"count": len(rows), "theses": [serialize_row(r, parse_json=True) for r in rows]}
 
 

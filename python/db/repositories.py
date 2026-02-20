@@ -120,14 +120,21 @@ class Database:
 
     # --- Theses ---
 
-    async def save_thesis(self, run_id: int, thesis: dict) -> int:
+    async def save_thesis(
+        self,
+        run_id: int,
+        thesis: dict,
+        status: str = "approved",
+        rejection_reason: str | None = None,
+    ) -> int:
         return await self.pool.fetchval(
             """
             INSERT INTO theses
                 (run_id, ticker, direction, thesis_text, catalyst, scores,
                  supporting_evidence, risks, overall_score,
-                 analyst_reasoning, critic_reasoning)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                 analyst_reasoning, critic_reasoning,
+                 status, rejection_reason)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
             RETURNING id
             """,
             run_id,
@@ -141,6 +148,8 @@ class Database:
             thesis["scores"]["overall"],
             thesis.get("analyst_reasoning"),
             thesis.get("critic_reasoning"),
+            status,
+            rejection_reason,
         )
 
     # --- Recommendations ---
@@ -526,23 +535,29 @@ class Database:
         return dict(row) if row else None
 
     async def get_theses(
-        self, ticker: str | None = None, limit: int = 50
+        self, ticker: str | None = None, status: str | None = None, limit: int = 50
     ) -> list[dict]:
+        conditions = []
+        params: list = []
+        idx = 1
+
         if ticker:
-            rows = await self.pool.fetch(
-                """
-                SELECT * FROM theses
-                WHERE ticker = $1
-                ORDER BY created_at DESC
-                LIMIT $2
-                """,
-                ticker.upper(),
-                limit,
-            )
-        else:
-            rows = await self.pool.fetch(
-                "SELECT * FROM theses ORDER BY created_at DESC LIMIT $1", limit
-            )
+            conditions.append(f"ticker = ${idx}")
+            params.append(ticker.upper())
+            idx += 1
+
+        if status:
+            conditions.append(f"status = ${idx}")
+            params.append(status)
+            idx += 1
+
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        params.append(limit)
+
+        rows = await self.pool.fetch(
+            f"SELECT * FROM theses {where} ORDER BY created_at DESC LIMIT ${idx}",
+            *params,
+        )
         return [dict(r) for r in rows]
 
     async def get_all_recommendations(self, status: str | None = None) -> list[dict]:

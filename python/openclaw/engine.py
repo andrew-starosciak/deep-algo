@@ -68,6 +68,9 @@ class WorkflowResult:
     final_output: BaseModel
     step_outputs: dict[str, BaseModel]  # step_id -> output
     run_id: int
+    aborted: bool = False
+    abort_step: str | None = None
+    abort_error: str | None = None
 
 
 class WorkflowEngine:
@@ -127,7 +130,19 @@ class WorkflowEngine:
                         error=result.error,
                     )
                 await self.db.complete_workflow_run(run_id, status="failed")
-                return None
+
+                # Return aborted result so callers can access step_outputs
+                step_outputs = {
+                    r.step_id: r.output for r in all_results if r.output is not None
+                }
+                return WorkflowResult(
+                    final_output=context,
+                    step_outputs=step_outputs,
+                    run_id=run_id,
+                    aborted=True,
+                    abort_step=step.id,
+                    abort_error=result.error,
+                )
 
         await self.db.complete_workflow_run(
             run_id,

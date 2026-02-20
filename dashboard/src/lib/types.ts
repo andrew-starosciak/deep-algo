@@ -57,6 +57,8 @@ export interface Thesis {
   overall_score: number;
   analyst_reasoning: string | null;
   critic_reasoning: string | null;
+  status: "approved" | "filtered" | "rejected";
+  rejection_reason: string | null;
   created_at: string;
 }
 

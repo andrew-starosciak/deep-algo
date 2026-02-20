@@ -39,18 +39,40 @@ export default function ThesisCard({ thesis, expanded = false }: Props) {
       ? JSON.parse(thesis.supporting_evidence)
       : [];
 
+  const statusVariant =
+    thesis.status === "approved"
+      ? ("profit" as const)
+      : thesis.status === "rejected"
+        ? ("loss" as const)
+        : ("neutral" as const);
+
+  const isDenied = thesis.status === "filtered" || thesis.status === "rejected";
+
   return (
-    <Card>
+    <Card className={isDenied ? "opacity-70" : undefined}>
       {/* Header */}
       <div className="flex items-center justify-between mb-3">
         <div className="flex items-center gap-2">
           <span className="font-bold text-lg">{thesis.ticker}</span>
           <Badge label={thesis.direction} variant={dirVariant} />
+          {thesis.status && thesis.status !== "approved" && (
+            <Badge
+              label={thesis.status === "filtered" ? "Filtered" : "Rejected"}
+              variant={statusVariant}
+            />
+          )}
         </div>
         <span className="text-xs text-text-secondary">
           {formatDateTime(thesis.created_at)}
         </span>
       </div>
+
+      {/* Rejection reason banner */}
+      {isDenied && thesis.rejection_reason && (
+        <div className="bg-loss/10 border border-loss/20 rounded px-3 py-1.5 mb-3 text-xs text-loss">
+          {thesis.rejection_reason}
+        </div>
+      )}
 
       {/* Scores */}
       <div className="flex flex-wrap gap-4 mb-3">

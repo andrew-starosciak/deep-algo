@@ -235,9 +235,13 @@ async def _cmd_run(args):
 
     result = await engine.run(workflow, initial_input)
 
+    if result is None:
+        print("\nWorkflow did not produce a final result.")
+        return
+
     # Persist research summary (valuable even if later gates fail)
     try:
-        research_output = result.step_outputs.get("research") if result else None
+        research_output = result.step_outputs.get("research")
         if research_output is not None:
             await engine.db.save_research_summary(
                 run_id=result.run_id, ticker=args.ticker.upper(), mode="cli",
@@ -247,8 +251,11 @@ async def _cmd_run(args):
     except Exception:
         logger.warning("Failed to save research summary", exc_info=True)
 
-    if result is None:
-        print("\nWorkflow did not produce a final result (aborted or escalated).")
+    # Save thesis regardless of outcome
+    await _save_thesis_early(engine, result)
+
+    if result.aborted:
+        print(f"\nWorkflow aborted at step '{result.abort_step}': {result.abort_error}")
         return
 
     print(f"\n{'='*60}")
@@ -259,6 +266,32 @@ async def _cmd_run(args):
     # If workflow produced an approved risk verification with a recommended contract,
     # save a TradeRecommendation to DB for manual approval.
     await _maybe_save_recommendation(engine, result, args)
+
+
+async def _save_thesis_early(engine, result) -> int | None:
+    """Save thesis to DB regardless of workflow outcome. Returns thesis_id or None."""
+    from schemas.thesis import Thesis
+
+    thesis = result.step_outputs.get("critique") or result.step_outputs.get("evaluate")
+    if not isinstance(thesis, Thesis):
+        return None
+    if not hasattr(engine.db, "save_thesis"):
+        return None
+
+    from openclaw.scheduler import _classify_thesis_outcome
+
+    status, reason = _classify_thesis_outcome(result)
+    try:
+        thesis_id = await engine.db.save_thesis(
+            result.run_id, thesis.model_dump(),
+            status=status, rejection_reason=reason,
+        )
+        # Stash on result for _maybe_save_recommendation to use
+        result._thesis_id = thesis_id
+        return thesis_id
+    except Exception:
+        logger.exception("Failed to save thesis")
+        return None
 
 
 async def _get_equity(args):
@@ -282,7 +315,6 @@ async def _maybe_save_recommendation(engine, result, args):
     from schemas.thesis import Thesis
 
     # Need both the thesis (with contract) and the risk verification (approved)
-    # Prefer critic-adjusted thesis over raw analyst thesis
     thesis = result.step_outputs.get("critique") or result.step_outputs.get("evaluate")
     verification = result.step_outputs.get("verify")
 
@@ -301,12 +333,14 @@ async def _maybe_save_recommendation(engine, result, args):
     if not hasattr(engine.db, "save_thesis"):
         return
 
+    # Use thesis_id from _save_thesis_early if available
+    thesis_id = getattr(result, "_thesis_id", None)
+    if thesis_id is None:
+        return
+
     try:
         equity = await _get_equity(args)
         position_size_usd = verification.position_size_pct * equity / Decimal("100")
-
-        # Save thesis first
-        thesis_id = await engine.db.save_thesis(result.run_id, thesis.model_dump())
 
         # Build and save recommendation
         rec_data = {
@@ -489,9 +523,14 @@ async def _cmd_run_all(args):
             results["failed"].append(ticker)
             continue
 
+        if result is None:
+            print(f"  FAILED (no result)")
+            results["failed"].append(ticker)
+            continue
+
         # Save research summary
         try:
-            research_output = result.step_outputs.get("research") if result else None
+            research_output = result.step_outputs.get("research")
             if research_output is not None:
                 await db.save_research_summary(
                     run_id=result.run_id, ticker=ticker, mode="run-all",
@@ -501,13 +540,25 @@ async def _cmd_run_all(args):
         except Exception:
             pass
 
-        if result is None:
+        # Save thesis regardless of outcome
+        thesis = result.step_outputs.get("critique") or result.step_outputs.get("evaluate")
+        thesis_id = None
+        if isinstance(thesis, Thesis):
+            from openclaw.scheduler import _classify_thesis_outcome
+            status, reason = _classify_thesis_outcome(result)
+            try:
+                thesis_id = await db.save_thesis(
+                    result.run_id, thesis.model_dump(),
+                    status=status, rejection_reason=reason,
+                )
+            except Exception:
+                pass
+
+        if result.aborted:
             print(f"  ABORTED (did not pass gates)")
             results["aborted"].append(ticker)
             continue
 
-        # Prefer critic-adjusted thesis over raw analyst thesis
-        thesis = result.step_outputs.get("critique") or result.step_outputs.get("evaluate")
         verification = result.step_outputs.get("verify")
 
         if (
@@ -534,13 +585,17 @@ async def _cmd_run_all(args):
                 results["failed"].append(ticker)
                 continue
 
+        if thesis_id is None:
+            print(f"  FAILED (thesis not saved)")
+            results["failed"].append(ticker)
+            continue
+
         # Save recommendation
         try:
             account = await ib_client.account_summary()
             equity = account.net_liquidation
             position_size_usd = verification.position_size_pct * equity / Decimal("100")
 
-            thesis_id = await db.save_thesis(result.run_id, thesis.model_dump())
             rec_data = {
                 "contract": thesis.recommended_contract.model_dump(),
                 "position_size_pct": str(verification.position_size_pct),

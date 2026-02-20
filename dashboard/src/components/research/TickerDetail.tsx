@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import Link from "next/link";
 import { useTickerTheses, useRecommendations } from "@/lib/hooks";
 import ThesisCard from "./ThesisCard";
@@ -7,11 +8,14 @@ import Card from "@/components/ui/Card";
 import Badge from "@/components/ui/Badge";
 import { formatCurrency, formatDate } from "@/lib/utils";
 
+type StatusFilter = "all" | "approved" | "filtered" | "rejected";
+
 interface Props {
   ticker: string;
 }
 
 export default function TickerDetail({ ticker }: Props) {
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const { data: thesesData, isLoading } = useTickerTheses(ticker);
   const { data: recsData } = useRecommendations();
 
@@ -79,14 +83,39 @@ export default function TickerDetail({ ticker }: Props) {
       )}
 
       <div>
-        <h2 className="text-sm font-medium text-text-secondary mb-2">
-          Thesis History ({thesesData?.count || 0})
-        </h2>
+        <div className="flex items-center justify-between mb-2">
+          <h2 className="text-sm font-medium text-text-secondary">
+            Thesis History ({thesesData?.count || 0})
+          </h2>
+          <div className="flex gap-1">
+            {(["all", "approved", "filtered", "rejected"] as StatusFilter[]).map(
+              (f) => (
+                <button
+                  key={f}
+                  onClick={() => setStatusFilter(f)}
+                  className={`px-2 py-0.5 rounded text-xs font-medium transition-colors ${
+                    statusFilter === f
+                      ? "bg-accent/20 text-accent"
+                      : "text-text-secondary hover:text-text-primary"
+                  }`}
+                >
+                  {f === "all" ? "All" : f.charAt(0).toUpperCase() + f.slice(1)}
+                </button>
+              )
+            )}
+          </div>
+        </div>
         {thesesData?.theses?.length ? (
           <div className="flex flex-col gap-3">
-            {thesesData.theses.map((t, i) => (
-              <ThesisCard key={t.id} thesis={t} expanded={i === 0} />
-            ))}
+            {thesesData.theses
+              .filter(
+                (t) =>
+                  statusFilter === "all" ||
+                  (t.status || "approved") === statusFilter
+              )
+              .map((t, i) => (
+                <ThesisCard key={t.id} thesis={t} expanded={i === 0} />
+              ))}
           </div>
         ) : (
           <div className="text-text-secondary text-sm">
