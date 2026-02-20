@@ -200,13 +200,14 @@ class Database:
         return [dict(r) for r in rows]
 
     async def insert_position(self, position: dict) -> int:
+        qty = position["quantity"]
         return await self.pool.fetchval(
             """
             INSERT INTO options_positions
                 (recommendation_id, ticker, "right", strike, expiry,
-                 quantity, avg_fill_price, current_price, cost_basis,
-                 unrealized_pnl, ib_con_id, status, opened_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'open', NOW())
+                 quantity, original_quantity, avg_fill_price, current_price,
+                 cost_basis, unrealized_pnl, ib_con_id, status, opened_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'open', NOW())
             RETURNING id
             """,
             position.get("recommendation_id"),
@@ -214,7 +215,8 @@ class Database:
             position["right"],
             position["strike"],
             position["expiry"],
-            position["quantity"],
+            qty,
+            qty,  # original_quantity = initial quantity
             position["avg_fill_price"],
             position["current_price"],
             position["cost_basis"],
@@ -239,11 +241,17 @@ class Database:
     async def partial_close_position(
         self, position_id: int, new_quantity: int, realized_pnl: Decimal
     ):
-        """Update a position after a partial close (reduce quantity, add realized P&L)."""
+        """Update a position after a partial close (reduce quantity, add realized P&L).
+
+        Also recalculates cost_basis for the remaining contracts.
+        """
         await self.pool.execute(
             """
             UPDATE options_positions
-            SET quantity = $2, realized_pnl = realized_pnl + $3, updated_at = NOW()
+            SET quantity = $2,
+                realized_pnl = realized_pnl + $3,
+                cost_basis = avg_fill_price * $2 * 100,
+                updated_at = NOW()
             WHERE id = $1
             """,
             position_id,
@@ -389,6 +397,23 @@ class Database:
             "SELECT COALESCE(SUM(realized_pnl), 0) FROM options_positions WHERE status = 'closed'"
         )
         return Decimal(str(val))
+
+    async def get_total_realized_pnl_all(self) -> Decimal:
+        """Sum realized P&L across ALL positions (open + closed).
+
+        Open positions can have realized P&L from partial closes (e.g. PT1 sell half).
+        """
+        val = await self.pool.fetchval(
+            "SELECT COALESCE(SUM(realized_pnl), 0) FROM options_positions"
+        )
+        return Decimal(str(val))
+
+    async def get_latest_equity(self) -> Decimal:
+        """Get the most recent net liquidation value from equity snapshots."""
+        val = await self.pool.fetchval(
+            "SELECT net_liquidation FROM equity_snapshots ORDER BY timestamp DESC LIMIT 1"
+        )
+        return Decimal(str(val)) if val else Decimal("0")
 
     async def get_closed_positions_count(self) -> int:
         val = await self.pool.fetchval(

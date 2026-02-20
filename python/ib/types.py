@@ -77,6 +77,7 @@ class OptionsPosition(BaseModel):
     strike: Decimal
     expiry: _dt.date
     quantity: int
+    original_quantity: int | None = None
     avg_fill_price: Decimal
     current_price: Decimal
     cost_basis: Decimal

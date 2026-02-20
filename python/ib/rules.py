@@ -67,7 +67,10 @@ def check_profit_targets(pos: OptionsPosition, config: ManagerConfig) -> StopAct
     """Mechanical profit-taking ladder.
 
     Target 2 (+100%): close all remaining.
-    Target 1 (+50%): sell half if quantity > 1.
+    Target 1 (+50%): sell half if quantity > 1 AND PT1 hasn't already fired.
+
+    PT1 detection: if quantity < original_quantity, we've already taken partial
+    profits so only PT2 should trigger on the remaining runner.
     """
     pnl_pct = pos.pnl_pct()
 
@@ -79,7 +82,13 @@ def check_profit_targets(pos: OptionsPosition, config: ManagerConfig) -> StopAct
         )
         return StopAction(close_all=True, reason=CloseReason.PROFIT_TARGET)
 
-    # Target 1: sell half
+    # Target 1: sell half — only if we haven't already taken partial profits
+    pt1_already_taken = (
+        pos.original_quantity is not None and pos.quantity < pos.original_quantity
+    )
+    if pt1_already_taken:
+        return None
+
     if pnl_pct >= config.profit_target_1_pct and pos.quantity > 1:
         half = pos.quantity // 2
         if half > 0:

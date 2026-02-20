@@ -11,11 +11,22 @@ interface Props {
 export default function AccountStats({ data }: Props) {
   const costBasis = parseFloat(data.total_cost_basis);
   const unrealized = parseFloat(data.total_unrealized_pnl);
+  const realized = parseFloat(data.total_realized_pnl);
+  const totalPnL = unrealized + realized;
   const roe = costBasis > 0 ? (unrealized / costBasis) * 100 : 0;
+  const equity = parseFloat(data.account_equity);
 
   const stats = [
-    { label: "Options Exposure", value: formatCurrency(data.total_options_exposure) },
-    { label: "Cost Basis", value: formatCurrency(data.total_cost_basis) },
+    {
+      label: "Account Equity",
+      value: equity > 0 ? formatCurrency(equity) : "—",
+      big: true,
+    },
+    {
+      label: "Total P&L",
+      value: formatPnL(totalPnL),
+      color: getPnLColor(totalPnL),
+    },
     {
       label: "Unrealized P&L",
       value: formatPnL(data.total_unrealized_pnl),
@@ -27,8 +38,8 @@ export default function AccountStats({ data }: Props) {
       value: formatPnL(data.total_realized_pnl),
       color: getPnLColor(data.total_realized_pnl),
     },
-    { label: "Open Positions", value: String(data.open_positions) },
-    { label: "Closed Trades", value: String(data.closed_trades) },
+    { label: "Options Exposure", value: formatCurrency(data.total_options_exposure) },
+    { label: "Open / Closed", value: `${data.open_positions} / ${data.closed_trades}` },
   ];
 
   return (
@@ -36,7 +47,9 @@ export default function AccountStats({ data }: Props) {
       {stats.map((s) => (
         <Card key={s.label} className="text-center">
           <div className="text-xs text-text-secondary mb-1">{s.label}</div>
-          <div className={`text-lg font-semibold ${s.color || "text-text-primary"}`}>
+          <div
+            className={`font-semibold ${s.big ? "text-xl" : "text-lg"} ${s.color || "text-text-primary"}`}
+          >
             {s.value}
             {s.sub && (
               <span className="text-xs ml-1 text-text-secondary">{s.sub}</span>

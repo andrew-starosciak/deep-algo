@@ -19,6 +19,7 @@ export interface Position {
 }
 
 export interface PortfolioOverview {
+  account_equity: string;
   open_positions: number;
   closed_trades: number;
   total_unrealized_pnl: string;

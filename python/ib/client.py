@@ -404,11 +404,18 @@ class IBClient:
             if status == "Filled":
                 break
 
-            # PreSubmitted = accepted by IB but waiting for market open.
-            # Submitted = live order working in the market (after-hours or during market).
-            # Return immediately with pending=True — the position will appear in
-            # IB's portfolio once the order fills and _sync_positions will pick it up.
+            # PreSubmitted/Submitted: order accepted by IB.
+            # MKT orders fill quickly during market hours — keep waiting.
+            # LMT orders may sit indefinitely — return pending after a grace period.
             if status in ("PreSubmitted", "Submitted"):
+                if order_type == "MKT" and elapsed < _ORDER_FILL_TIMEOUT_SECS:
+                    # MKT orders should fill shortly — keep polling
+                    logger.info(
+                        "Order %d %s (MKT) — waiting for fill (elapsed %ds)",
+                        trade.order.orderId, status, elapsed,
+                    )
+                    continue
+
                 logger.info(
                     "Order %d %s — accepted by IB (pending fill)",
                     trade.order.orderId, status,

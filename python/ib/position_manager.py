@@ -339,6 +339,16 @@ class PositionManager:
                 order_type="MKT",
             )
 
+            if fill.pending:
+                # MKT order didn't fill within timeout — _sync_positions will
+                # reconcile once the fill appears in IB's portfolio.
+                logger.warning(
+                    "SELL order for %s pending (not filled yet) — skipping DB update. "
+                    "Position will reconcile on next sync cycle.",
+                    pos.ticker,
+                )
+                return
+
             realized = (fill.avg_fill_price - pos.avg_fill_price) * qty * 100
 
             if action.close_all:

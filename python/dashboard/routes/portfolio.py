@@ -23,24 +23,28 @@ def _dec(v) -> str:
 async def portfolio_overview(request: Request):
     db = request.app.state.db
 
-    positions, total_exposure, total_realized, closed_count = await asyncio.gather(
+    positions, total_exposure, closed_count, latest_equity = await asyncio.gather(
         db.get_open_positions(),
         db.get_total_options_exposure(),
-        db.get_total_realized_pnl(),
         db.get_closed_positions_count(),
+        db.get_latest_equity(),
     )
 
     total_unrealized = sum(Decimal(str(p.get("unrealized_pnl", 0))) for p in positions)
     total_cost = sum(Decimal(str(p.get("cost_basis", 0))) for p in positions)
+    # Include realized P&L from ALL positions (open + closed) — partial closes
+    # on open positions also have realized P&L
+    all_realized = await db.get_total_realized_pnl_all()
 
     calls = [p for p in positions if p.get("right") == "call"]
     puts = [p for p in positions if p.get("right") == "put"]
 
     return {
+        "account_equity": _dec(latest_equity),
         "open_positions": len(positions),
         "closed_trades": closed_count,
         "total_unrealized_pnl": _dec(total_unrealized),
-        "total_realized_pnl": _dec(total_realized),
+        "total_realized_pnl": _dec(all_realized),
         "total_options_exposure": _dec(total_exposure),
         "total_cost_basis": _dec(total_cost),
         "calls_count": len(calls),
