@@ -106,6 +106,8 @@ class CloseReason(StrEnum):
     ALLOCATION_EXCEEDED = "allocation_exceeded"
     MANUAL = "manual"
     THESIS_INVALIDATED = "thesis_invalid"
+    REVIEW_CLOSE = "review_close"
+    REVIEW_REDUCE = "review_reduce"
 
 
 @dataclass
@@ -128,3 +130,4 @@ class ManagerConfig:
     time_stop_dte: int = 7
     max_allocation_pct: Decimal = Decimal("10")
     max_correlated: int = 3
+    add_size_pct: Decimal = Decimal("2")  # fallback % of equity for review "add"

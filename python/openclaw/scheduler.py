@@ -1,9 +1,9 @@
-"""Cron-driven workflow scheduling via APScheduler.
+"""Cron-driven workflow scheduling with lightweight async cron loop.
 
 Runs three types of jobs:
 1. Research workflows — trade-thesis for each watchlist ticker
-2. Position monitoring — position manager tick cycle
-3. Position reviews — LLM-driven review of open positions (future)
+2. Position monitoring — position manager tick cycle (30s loop during market hours)
+3. Position reviews — LLM-driven review of open positions
 """
 
 from __future__ import annotations
@@ -11,16 +11,57 @@ from __future__ import annotations
 import asyncio
 import datetime as _dt
 import logging
+import zoneinfo
 from decimal import Decimal
-from typing import Any
-
-from apscheduler import AsyncScheduler
-from apscheduler.triggers.cron import CronTrigger
+from typing import Any, Callable, Coroutine
 
 logger = logging.getLogger(__name__)
 
-# All times in US Eastern
-TIMEZONE = "America/New_York"
+ET = zoneinfo.ZoneInfo("America/New_York")
+
+
+# ---------------------------------------------------------------------------
+# Lightweight async cron — replaces APScheduler v4 alpha (which has a bug
+# where CronTrigger.next() skips same-day fire times).
+# ---------------------------------------------------------------------------
+
+
+class _CronJob:
+    """A single cron-scheduled async job."""
+
+    __slots__ = ("name", "func", "hour", "minute", "days", "_last_fire")
+
+    def __init__(
+        self,
+        name: str,
+        func: Callable[[], Coroutine],
+        hour: int,
+        minute: int,
+        days: set[int],  # weekday numbers, 0=Mon … 6=Sun
+    ):
+        self.name = name
+        self.func = func
+        self.hour = hour
+        self.minute = minute
+        self.days = days
+        self._last_fire: _dt.date | None = None
+
+    def should_fire(self, now: _dt.datetime) -> bool:
+        if now.weekday() not in self.days:
+            return False
+        if (now.hour, now.minute) < (self.hour, self.minute):
+            return False
+        # Fire at most once per calendar day
+        if self._last_fire == now.date():
+            return False
+        return True
+
+    def mark_fired(self, now: _dt.datetime) -> None:
+        self._last_fire = now.date()
+
+
+MON_FRI = {0, 1, 2, 3, 4}
+SAT = {5}
 
 
 def _classify_thesis_outcome(result) -> tuple[str, str | None]:
@@ -54,45 +95,42 @@ class WorkflowScheduler:
         self.ib_client = ib_client
         self.notifier = notifier
         self.auto_approve = auto_approve
-        self.scheduler = AsyncScheduler()
         self._position_manager = None
+        self._cron_jobs: list[_CronJob] = []
 
-    async def setup(self) -> None:
+    def _register_cron_jobs(self) -> None:
         """Register all scheduled jobs."""
-        # Pre-market: run trade-thesis for each watchlist ticker
-        await self.scheduler.add_schedule(
-            self._premarket_research,
-            CronTrigger(hour=8, minute=0, day_of_week="mon-fri", timezone=TIMEZONE),
-            id="premarket_research",
-        )
-        logger.info("Scheduled premarket_research: 8:00 AM ET Mon-Fri")
+        self._cron_jobs = [
+            _CronJob("premarket_research", self._premarket_research, 8, 0, MON_FRI),
+            _CronJob("weekly_deep_dive", self._weekly_deep_dive, 10, 0, SAT),
+        ]
+        for job in self._cron_jobs:
+            days_str = "Mon-Fri" if job.days == MON_FRI else "Sat"
+            logger.info(
+                "Scheduled %s: %02d:%02d ET %s", job.name, job.hour, job.minute, days_str,
+            )
 
-        # Midday: monitor positions (tick cycle)
-        await self.scheduler.add_schedule(
-            self._position_tick,
-            CronTrigger(hour=12, minute=30, day_of_week="mon-fri", timezone=TIMEZONE),
-            id="midday_position_check",
-        )
-        logger.info("Scheduled midday_position_check: 12:30 PM ET Mon-Fri")
-
-        # Post-market: monitor positions
-        await self.scheduler.add_schedule(
-            self._position_tick,
-            CronTrigger(hour=16, minute=30, day_of_week="mon-fri", timezone=TIMEZONE),
-            id="postmarket_position_check",
-        )
-        logger.info("Scheduled postmarket_position_check: 4:30 PM ET Mon-Fri")
-
-        # Weekend: deep dive research for all watchlist tickers
-        await self.scheduler.add_schedule(
-            self._weekly_deep_dive,
-            CronTrigger(hour=10, minute=0, day_of_week="sat", timezone=TIMEZONE),
-            id="weekly_deep_dive",
-        )
-        logger.info("Scheduled weekly_deep_dive: 10:00 AM ET Saturday")
+    async def _cron_loop(self) -> None:
+        """Check cron jobs every 30s and fire when due."""
+        while True:
+            try:
+                now = _dt.datetime.now(ET)
+                for job in self._cron_jobs:
+                    if job.should_fire(now):
+                        job.mark_fired(now)
+                        logger.info("Cron firing: %s", job.name)
+                        try:
+                            await job.func()
+                        except Exception:
+                            logger.exception("Cron job %s failed", job.name)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Cron loop error")
+            await asyncio.sleep(30)
 
     async def start(self) -> None:
-        """Start Discord, connect IB, then run scheduler + position loop."""
+        """Start Discord, connect IB, then run cron + position loop."""
         from ib.position_manager import PositionManager
 
         # Start Discord bot FIRST — ib_async conflicts with discord.py
@@ -113,41 +151,38 @@ class WorkflowScheduler:
         if self.notifier:
             self.notifier.set_context(position_manager=self._position_manager)
 
-        # Start scheduler as async context manager before adding schedules
-        async with self.scheduler:
-            await self.setup()
+        self._register_cron_jobs()
 
-            # Run position manager tick loop as a background task
-            tick_task = asyncio.create_task(self._position_tick_loop())
-            logger.info("Scheduler + position manager started — waiting for triggers")
+        # Run position tick loop + cron loop as background tasks
+        tick_task = asyncio.create_task(self._position_tick_loop())
+        cron_task = asyncio.create_task(self._cron_loop())
+        logger.info("Scheduler + position manager started — waiting for triggers")
 
-            try:
-                await self.scheduler.start_in_background()
-                await asyncio.Event().wait()
-            except (KeyboardInterrupt, asyncio.CancelledError):
-                logger.info("Scheduler shutting down")
-            finally:
-                tick_task.cancel()
-                await self.ib_client.disconnect()
+        try:
+            await asyncio.Event().wait()
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            logger.info("Scheduler shutting down")
+        finally:
+            tick_task.cancel()
+            cron_task.cancel()
+            await self.ib_client.disconnect()
 
     async def _position_tick_loop(self) -> None:
-        """Continuous position monitoring during market hours (every 60s)."""
-        import zoneinfo
-
-        et = zoneinfo.ZoneInfo("America/New_York")
+        """Continuous position monitoring during market hours (every 30s)."""
         poll_interval = self._position_manager.config.poll_interval_secs
 
         logger.info("Position tick loop started (every %ds during market hours)", poll_interval)
 
         while True:
             try:
-                now = _dt.datetime.now(et)
+                now = _dt.datetime.now(ET)
                 market_open = now.replace(hour=9, minute=30, second=0, microsecond=0)
                 market_close = now.replace(hour=16, minute=0, second=0, microsecond=0)
                 is_weekday = now.weekday() < 5
 
                 if is_weekday and market_open <= now <= market_close:
                     await self._position_manager._tick()
+                    await self._execute_deferred_reviews()
                     await self._record_equity_snapshot()
                 elif is_weekday and now < market_open:
                     # Sleep until market open
@@ -180,6 +215,49 @@ class WorkflowScheduler:
             )
         except Exception:
             logger.warning("Failed to record equity snapshot", exc_info=True)
+
+    async def _execute_deferred_reviews(self) -> None:
+        """Pick up reviews deferred from premarket and execute during market hours."""
+        try:
+            deferred = await self.db.get_deferred_reviews()
+        except Exception:
+            logger.warning("Failed to fetch deferred reviews", exc_info=True)
+            return
+
+        if not deferred:
+            return
+
+        from ib.types import OptionsPosition as _OP
+
+        for review in deferred:
+            review_id = review["id"]
+            position_id = review["position_id"]
+            try:
+                fresh_pos = await self.db.get_position_by_id(position_id)
+                if not fresh_pos or fresh_pos.get("status") != "open":
+                    await self.db.update_review_execution(review_id, "skipped")
+                    continue
+
+                pos_obj = _OP(**fresh_pos)
+                review_data = {
+                    "recommended_action": review["recommended_action"],
+                    "thesis_still_valid": review.get("thesis_still_valid"),
+                    "reasoning": review.get("reasoning"),
+                }
+                exec_status = await self._position_manager.execute_review(
+                    review_data, pos_obj
+                )
+                await self.db.update_review_execution(review_id, exec_status)
+                logger.info(
+                    "Executed deferred review #%d for position #%d: %s",
+                    review_id, position_id, exec_status,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to execute deferred review #%d for position #%d",
+                    review_id, position_id,
+                )
+                await self.db.update_review_execution(review_id, "failed")
 
     async def _premarket_research(self) -> None:
         """Run trade-thesis workflow for each watchlist ticker."""
@@ -436,17 +514,39 @@ class WorkflowScheduler:
                 except Exception:
                     logger.warning("Failed to send review notification", exc_info=True)
 
-    async def _position_tick(self) -> None:
-        """Run one position manager tick: update prices, check rules."""
-        if self._position_manager is None:
-            logger.warning("Position manager not initialized, skipping tick")
-            return
+            # Auto-execute review action
+            action = review_output.recommended_action
+            if self._position_manager and action != "hold":
+                # Defer "add" to market hours — LMT buys at stale premarket
+                # prices are risky.  Close/reduce use MKT and IB will queue.
+                now_et = _dt.datetime.now(ET)
+                market_open = now_et.replace(hour=9, minute=30, second=0, microsecond=0)
+                if action == "add" and now_et < market_open:
+                    logger.info(
+                        "Deferring review add for %s #%s until market open",
+                        ticker, position_id,
+                    )
+                    await self.db.update_review_execution(review_id, "deferred")
+                else:
+                    try:
+                        from ib.types import OptionsPosition as _OP
 
-        logger.info("Running position check")
-        try:
-            await self._position_manager._tick()
-        except Exception:
-            logger.exception("Position check failed")
+                        fresh_pos = await self.db.get_position_by_id(position_id)
+                        if fresh_pos and fresh_pos.get("status") == "open":
+                            pos_obj = _OP(**fresh_pos)
+                            exec_status = await self._position_manager.execute_review(
+                                review_output.model_dump(), pos_obj
+                            )
+                        else:
+                            exec_status = "skipped"
+                    except Exception:
+                        logger.exception(
+                            "Failed to execute review action for %s #%s", ticker, position_id
+                        )
+                        exec_status = "failed"
+                    await self.db.update_review_execution(review_id, exec_status)
+            else:
+                await self.db.update_review_execution(review_id, "skipped")
 
     async def _get_watchlist_tickers(self) -> list[str]:
         """Get tickers from the watchlist."""

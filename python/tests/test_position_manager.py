@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, call
 import pytest
 
 from ib.position_manager import PositionManager
-from ib.types import AccountSummary, Fill, IBPortfolioItem, ManagerConfig, OptionQuote
+from ib.types import AccountSummary, CloseReason, Fill, IBPortfolioItem, ManagerConfig, OptionQuote, OptionsPosition
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -599,3 +599,324 @@ async def test_sync_empty_portfolio(manager, mock_db, mock_ib):
     mock_db.insert_position.assert_not_awaited()
     mock_db.update_position_price.assert_not_awaited()
     mock_db.close_position.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Review execution — close (TSLA scenario)
+# ---------------------------------------------------------------------------
+
+
+def _make_pos_obj(
+    pos_id: int = 1,
+    ticker: str = "TSLA",
+    quantity: int = 2,
+    avg_fill_price: Decimal = Decimal("9.00"),
+    status: str = "open",
+    recommendation_id: int | None = 1,
+    dte_days: int = 30,
+) -> OptionsPosition:
+    """Build an OptionsPosition model for review tests."""
+    cost_basis = avg_fill_price * quantity * 100
+    return OptionsPosition(
+        id=pos_id,
+        recommendation_id=recommendation_id,
+        ticker=ticker,
+        right="call",
+        strike=Decimal("250"),
+        expiry=_dt.date.today() + _dt.timedelta(days=dte_days),
+        quantity=quantity,
+        avg_fill_price=avg_fill_price,
+        current_price=avg_fill_price,
+        cost_basis=cost_basis,
+        unrealized_pnl=Decimal("0"),
+        status=status,
+    )
+
+
+@pytest.mark.asyncio
+async def test_review_close_tsla(manager, mock_db, mock_ib):
+    """TSLA review says 'close' → MKT SELL all, position closed in DB."""
+    pos = _make_pos_obj(ticker="TSLA", quantity=3, avg_fill_price=Decimal("12.50"))
+    review = {"recommended_action": "close", "thesis_still_valid": False, "reasoning": "Thesis invalidated"}
+
+    mock_ib.place_order.return_value = Fill(
+        order_id=10, symbol="TSLA", side="SELL", quantity=3,
+        avg_fill_price=Decimal("11.00"), commission=Decimal("1.95"),
+        filled_at=_dt.datetime.now(_dt.UTC),
+    )
+
+    result = await manager.execute_review(review, pos)
+
+    assert result == "success"
+    mock_ib.place_order.assert_awaited_once()
+    sell_call = mock_ib.place_order.await_args
+    assert sell_call.kwargs["side"] == "SELL"
+    assert sell_call.kwargs["quantity"] == 3
+    assert sell_call.kwargs["order_type"] == "MKT"
+
+    mock_db.close_position.assert_awaited_once()
+    close_args = mock_db.close_position.await_args[0]
+    assert close_args[0] == 1  # position id
+    assert close_args[1] == CloseReason.REVIEW_CLOSE.value
+
+
+@pytest.mark.asyncio
+async def test_review_close_notifies_discord(mock_db, mock_ib, config):
+    """Close review sends Discord notification."""
+    notifier = AsyncMock()
+    mgr = PositionManager(db=mock_db, ib_client=mock_ib, config=config, notifier=notifier)
+
+    pos = _make_pos_obj(ticker="TSLA", quantity=2)
+    review = {"recommended_action": "close"}
+
+    mock_ib.place_order.return_value = Fill(
+        order_id=10, symbol="TSLA", side="SELL", quantity=2,
+        avg_fill_price=Decimal("8.00"), commission=Decimal("1.30"),
+        filled_at=_dt.datetime.now(_dt.UTC),
+    )
+
+    await mgr.execute_review(review, pos)
+
+    notifier.send.assert_awaited_once()
+    msg = notifier.send.await_args[0][0]
+    assert "Closed" in msg
+    assert "TSLA" in msg
+    assert "review_close" in msg
+
+
+# ---------------------------------------------------------------------------
+# Review execution — reduce
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_review_reduce_sells_half(manager, mock_db, mock_ib):
+    """Reduce with qty=4 → sells 2 (half), partial close in DB."""
+    pos = _make_pos_obj(quantity=4, avg_fill_price=Decimal("10.00"))
+    review = {"recommended_action": "reduce"}
+
+    mock_ib.place_order.return_value = Fill(
+        order_id=11, symbol="TSLA", side="SELL", quantity=2,
+        avg_fill_price=Decimal("10.50"), commission=Decimal("1.30"),
+        filled_at=_dt.datetime.now(_dt.UTC),
+    )
+
+    result = await manager.execute_review(review, pos)
+
+    assert result == "success"
+    sell_call = mock_ib.place_order.await_args
+    assert sell_call.kwargs["quantity"] == 2  # half of 4
+    assert sell_call.kwargs["order_type"] == "MKT"
+
+    mock_db.partial_close_position.assert_awaited_once()
+    partial_args = mock_db.partial_close_position.await_args[0]
+    assert partial_args[0] == 1  # position id
+    assert partial_args[1] == 2  # remaining qty
+
+
+@pytest.mark.asyncio
+async def test_review_reduce_qty1_closes_entirely(manager, mock_db, mock_ib):
+    """Reduce with qty=1 → can't halve, closes all instead."""
+    pos = _make_pos_obj(quantity=1)
+    review = {"recommended_action": "reduce"}
+
+    mock_ib.place_order.return_value = Fill(
+        order_id=12, symbol="TSLA", side="SELL", quantity=1,
+        avg_fill_price=Decimal("9.50"), commission=Decimal("0.65"),
+        filled_at=_dt.datetime.now(_dt.UTC),
+    )
+
+    result = await manager.execute_review(review, pos)
+
+    assert result == "success"
+    mock_db.close_position.assert_awaited_once()
+    close_args = mock_db.close_position.await_args[0]
+    assert close_args[1] == CloseReason.REVIEW_REDUCE.value
+
+
+# ---------------------------------------------------------------------------
+# Review execution — add (AMZN scenario)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_review_add_amzn(manager, mock_db, mock_ib):
+    """AMZN review says 'add' → BUY more of same contract, new position row."""
+    pos = _make_pos_obj(
+        ticker="AMZN", quantity=2, avg_fill_price=Decimal("15.00"),
+        recommendation_id=5,
+    )
+    review = {"recommended_action": "add", "thesis_still_valid": True, "reasoning": "Strong momentum"}
+
+    # Original recommendation had $3000 sizing
+    mock_db.get_recommendation.return_value = {
+        "id": 5, "position_size_usd": Decimal("3000"),
+    }
+
+    mock_ib.get_option_quote.return_value = _make_quote(Decimal("16.00"))
+    mock_ib.place_order.return_value = Fill(
+        order_id=20, symbol="AMZN", side="BUY", quantity=1,
+        avg_fill_price=Decimal("16.80"), commission=Decimal("0.65"),
+        filled_at=_dt.datetime.now(_dt.UTC),
+    )
+
+    result = await manager.execute_review(review, pos)
+
+    assert result == "success"
+
+    # Should BUY with LMT at ask
+    buy_call = mock_ib.place_order.await_args
+    assert buy_call.kwargs["side"] == "BUY"
+    assert buy_call.kwargs["order_type"] == "LMT"
+    assert buy_call.kwargs["quantity"] == 1  # floor(3000 / (16.80 * 100)) = 1
+
+    # New position row inserted (not merged)
+    mock_db.insert_position.assert_awaited_once()
+    new_pos = mock_db.insert_position.await_args[0][0]
+    assert new_pos["ticker"] == "AMZN"
+    assert new_pos["recommendation_id"] == 5
+    assert new_pos["quantity"] == 1
+
+
+@pytest.mark.asyncio
+async def test_review_add_allocation_blocked(manager, mock_db, mock_ib):
+    """Add blocked when allocation would be exceeded."""
+    pos = _make_pos_obj(ticker="AMZN", recommendation_id=5)
+    review = {"recommended_action": "add"}
+
+    mock_db.get_recommendation.return_value = {"id": 5, "position_size_usd": Decimal("15000")}
+    # Already at $8000 exposure, new $15000 → $23000 > $20000 limit
+    mock_db.get_total_options_exposure.return_value = Decimal("8000")
+
+    result = await manager.execute_review(review, pos)
+
+    assert result == "failed"
+    mock_ib.place_order.assert_not_awaited()
+    mock_db.insert_position.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_review_add_fallback_sizing(manager, mock_db, mock_ib):
+    """Add uses 2% of equity when no original recommendation found."""
+    pos = _make_pos_obj(ticker="AMZN", recommendation_id=None)
+    review = {"recommended_action": "add"}
+
+    # No recommendation to look up
+    mock_db.get_recommendation.return_value = None
+
+    mock_ib.get_option_quote.return_value = _make_quote(Decimal("5.00"))
+    mock_ib.place_order.return_value = Fill(
+        order_id=21, symbol="AMZN", side="BUY", quantity=7,
+        avg_fill_price=Decimal("5.25"), commission=Decimal("4.55"),
+        filled_at=_dt.datetime.now(_dt.UTC),
+    )
+
+    result = await manager.execute_review(review, pos)
+
+    assert result == "success"
+    # 2% of $200k equity = $4000, at ask ~$5.25 → $525/contract → 7 contracts
+    buy_call = mock_ib.place_order.await_args
+    assert buy_call.kwargs["quantity"] == 7  # floor(4000 / (5.25 * 100))
+
+
+@pytest.mark.asyncio
+async def test_review_add_zero_quote(manager, mock_db, mock_ib):
+    """Add fails gracefully when quote is zero."""
+    pos = _make_pos_obj(ticker="AMZN", recommendation_id=5)
+    review = {"recommended_action": "add"}
+
+    mock_db.get_recommendation.return_value = {"id": 5, "position_size_usd": Decimal("3000")}
+    mock_ib.get_option_quote.return_value = _make_quote(Decimal("0"))
+
+    result = await manager.execute_review(review, pos)
+
+    assert result == "failed"
+    mock_ib.place_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_review_add_pending_fill(mock_db, mock_ib, config):
+    """Add order submitted but not filled → success, no position inserted."""
+    notifier = AsyncMock()
+    mgr = PositionManager(db=mock_db, ib_client=mock_ib, config=config, notifier=notifier)
+
+    pos = _make_pos_obj(ticker="AMZN", recommendation_id=5)
+    review = {"recommended_action": "add"}
+
+    mock_db.get_recommendation.return_value = {"id": 5, "position_size_usd": Decimal("3000")}
+    mock_ib.get_option_quote.return_value = _make_quote(Decimal("16.00"))
+    mock_ib.place_order.return_value = Fill(
+        order_id=22, symbol="AMZN", side="BUY", quantity=1,
+        avg_fill_price=Decimal("16.80"), commission=Decimal("0"),
+        filled_at=_dt.datetime.now(_dt.UTC),
+        pending=True,
+    )
+
+    result = await mgr.execute_review(review, pos)
+
+    assert result == "success"
+    # Pending → no position inserted (sync will pick it up)
+    mock_db.insert_position.assert_not_awaited()
+    # Discord still notified
+    notifier.send.assert_awaited_once()
+    msg = notifier.send.await_args[0][0]
+    assert "Submitted" in msg
+
+
+# ---------------------------------------------------------------------------
+# Review execution — hold, roll, unknown, closed position
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_review_hold_is_noop(manager, mock_db, mock_ib):
+    """Hold action does nothing."""
+    pos = _make_pos_obj()
+    review = {"recommended_action": "hold"}
+
+    result = await manager.execute_review(review, pos)
+
+    assert result == "skipped"
+    mock_ib.place_order.assert_not_awaited()
+    mock_db.close_position.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_review_roll_sends_warning(mock_db, mock_ib, config):
+    """Roll action sends Discord warning and returns skipped."""
+    notifier = AsyncMock()
+    mgr = PositionManager(db=mock_db, ib_client=mock_ib, config=config, notifier=notifier)
+
+    pos = _make_pos_obj()
+    review = {"recommended_action": "roll"}
+
+    result = await mgr.execute_review(review, pos)
+
+    assert result == "skipped"
+    mock_ib.place_order.assert_not_awaited()
+    notifier.send.assert_awaited_once()
+    assert "roll" in notifier.send.await_args[0][0].lower()
+
+
+@pytest.mark.asyncio
+async def test_review_skips_closed_position(manager, mock_db, mock_ib):
+    """Review on a closed position is skipped."""
+    pos = _make_pos_obj(status="closed")
+    review = {"recommended_action": "close"}
+
+    result = await manager.execute_review(review, pos)
+
+    assert result == "skipped"
+    mock_ib.place_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_review_unknown_action(manager, mock_db, mock_ib):
+    """Unknown action string returns skipped."""
+    pos = _make_pos_obj()
+    review = {"recommended_action": "yolo_all_in"}
+
+    result = await manager.execute_review(review, pos)
+
+    assert result == "skipped"
+    mock_ib.place_order.assert_not_awaited()

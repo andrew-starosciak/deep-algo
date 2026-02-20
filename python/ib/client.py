@@ -457,7 +457,11 @@ class IBClient:
                 )
 
         avg_price = Decimal(str(trade.orderStatus.avgFillPrice))
-        commission = sum(Decimal(str(f.commission)) for f in trade.fills if f.commission)
+        commission = sum(
+            Decimal(str(f.commissionReport.commission))
+            for f in trade.fills
+            if f.commissionReport and f.commissionReport.commission
+        )
 
         logger.info(
             "Filled: %s %d %s @ %s (commission $%s)",

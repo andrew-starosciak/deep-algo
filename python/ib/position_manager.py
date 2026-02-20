@@ -8,7 +8,7 @@ import math
 from decimal import Decimal
 
 from ib.rules import check_allocation, check_profit_targets, check_stop_rules
-from ib.types import ManagerConfig, OptionsPosition, StopAction
+from ib.types import CloseReason, ManagerConfig, OptionsPosition, StopAction
 from schemas.thesis import ContractSpec
 
 logger = logging.getLogger(__name__)
@@ -110,11 +110,25 @@ class PositionManager:
                     await self.db.update_position_con_id(db_pos["id"], ib_item.con_id)
 
             if db_pos:
-                # Known position — update price from IB
+                # Known position — sync price, quantity, avg cost from IB
                 seen_db_ids.add(db_pos["id"])
-                await self.db.update_position_price(
-                    db_pos["id"], ib_item.market_price, ib_item.unrealized_pnl
-                )
+                ib_qty = abs(ib_item.position)
+                db_qty = db_pos.get("quantity", 0)
+                if ib_qty != db_qty:
+                    per_share = ib_item.avg_cost / 100 if ib_item.sec_type == "OPT" else ib_item.avg_cost
+                    cost_basis = ib_item.avg_cost * ib_qty
+                    logger.info(
+                        "Syncing %s qty: DB=%d → IB=%d (avg_cost=%s)",
+                        ib_item.symbol, db_qty, ib_qty, per_share,
+                    )
+                    await self.db.update_position_from_ib(
+                        db_pos["id"], ib_qty, per_share,
+                        ib_item.market_price, ib_item.unrealized_pnl, cost_basis,
+                    )
+                else:
+                    await self.db.update_position_price(
+                        db_pos["id"], ib_item.market_price, ib_item.unrealized_pnl
+                    )
             else:
                 # New position not in our DB — insert as external
                 # IB avgCost for options includes the 100x multiplier
@@ -385,3 +399,145 @@ class PositionManager:
 
         except Exception:
             logger.exception("Failed to execute %s on %s", action.reason.value, pos.ticker)
+            raise
+
+    async def execute_review(self, review: dict, pos: OptionsPosition) -> str:
+        """Execute a position review action. Returns status string."""
+        if pos.status != "open":
+            logger.info("Skipping review execution for %s — position not open", pos.ticker)
+            return "skipped"
+
+        action_name = review.get("recommended_action", "hold")
+
+        if action_name == "hold":
+            return "skipped"
+
+        if action_name == "roll":
+            msg = f"Review for {pos.ticker} recommends **roll** — not yet implemented, skipping"
+            logger.warning(msg)
+            if self.notifier:
+                await self.notifier.send(msg)
+            return "skipped"
+
+        if action_name == "close":
+            action = StopAction(close_all=True, reason=CloseReason.REVIEW_CLOSE)
+            try:
+                await self._execute_action(pos, action)
+                return "success"
+            except Exception:
+                return "failed"
+
+        if action_name == "reduce":
+            if pos.quantity <= 1:
+                # Can't sell half of 1 — close entirely
+                action = StopAction(close_all=True, reason=CloseReason.REVIEW_REDUCE)
+            else:
+                half = pos.quantity // 2
+                action = StopAction(close_all=False, quantity=half, reason=CloseReason.REVIEW_REDUCE)
+            try:
+                await self._execute_action(pos, action)
+                return "success"
+            except Exception:
+                return "failed"
+
+        if action_name == "add":
+            return await self._execute_review_add(pos)
+
+        logger.warning("Unknown review action '%s' for %s — skipping", action_name, pos.ticker)
+        return "skipped"
+
+    async def _execute_review_add(self, pos: OptionsPosition) -> str:
+        """Execute an 'add' review action — buy more of the same contract."""
+        try:
+            # Determine sizing: prefer original recommendation's position_size_usd
+            position_size_usd = None
+            if pos.recommendation_id:
+                rec = await self.db.get_recommendation(pos.recommendation_id)
+                if rec and rec.get("position_size_usd"):
+                    position_size_usd = Decimal(str(rec["position_size_usd"]))
+
+            # Fallback: add_size_pct of account equity
+            account = await self.ib.account_summary()
+            equity = account.net_liquidation
+            if position_size_usd is None:
+                position_size_usd = equity * self.config.add_size_pct / Decimal("100")
+
+            # Allocation check
+            exposure = await self.db.get_total_options_exposure()
+            approved, reason = check_allocation(
+                position_size_usd, exposure, equity, self.config
+            )
+            if not approved:
+                logger.warning("Allocation check failed for add on %s: %s", pos.ticker, reason)
+                if self.notifier:
+                    await self.notifier.send(
+                        f"Review add for **{pos.ticker}** blocked: {reason}"
+                    )
+                return "failed"
+
+            # Build contract from existing position
+            contract = ContractSpec(
+                ticker=pos.ticker,
+                right=pos.right,
+                strike=pos.strike,
+                expiry=pos.expiry,
+                entry_price_low=pos.avg_fill_price,
+                entry_price_high=pos.avg_fill_price,
+            )
+
+            # Get quote and calculate quantity
+            quote = await self.ib.get_option_quote(contract)
+            limit_price = quote.ask if quote.ask > 0 else quote.mid
+            if limit_price <= 0:
+                logger.warning("Zero quote for add on %s — skipping", pos.ticker)
+                return "failed"
+
+            price_per_contract = limit_price * 100
+            quantity = max(1, int(position_size_usd / price_per_contract))
+
+            # Place order
+            fill = await self.ib.place_order(
+                contract=contract,
+                side="BUY",
+                quantity=quantity,
+                order_type="LMT",
+                limit_price=limit_price,
+            )
+
+            if fill.pending:
+                logger.info(
+                    "Review add for %s: BUY %d @ %s (pending fill)",
+                    pos.ticker, quantity, limit_price,
+                )
+            else:
+                cost_basis = fill.avg_fill_price * fill.quantity * 100
+                await self.db.insert_position({
+                    "recommendation_id": pos.recommendation_id,
+                    "ib_con_id": fill.con_id,
+                    "ticker": pos.ticker,
+                    "right": pos.right,
+                    "strike": pos.strike,
+                    "expiry": pos.expiry,
+                    "quantity": fill.quantity,
+                    "avg_fill_price": fill.avg_fill_price,
+                    "current_price": fill.avg_fill_price,
+                    "cost_basis": cost_basis,
+                    "unrealized_pnl": Decimal("0"),
+                })
+                logger.info(
+                    "Review add filled: BUY %d %s %s %s @ %s",
+                    fill.quantity, pos.ticker, pos.right, pos.strike, fill.avg_fill_price,
+                )
+
+            if self.notifier:
+                label = "*Submitted*" if fill.pending else "*Filled*"
+                await self.notifier.send(
+                    f"{label} review add: {fill.quantity}x {pos.ticker} "
+                    f"{pos.right} {pos.strike} @ ${fill.avg_fill_price}"
+                )
+
+            return "success"
+
+        except Exception:
+            logger.exception("Failed to execute review add for %s", pos.ticker)
+            return "failed"

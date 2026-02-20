@@ -238,6 +238,31 @@ class Database:
             unrealized_pnl,
         )
 
+    async def update_position_from_ib(
+        self,
+        position_id: int,
+        quantity: int,
+        avg_fill_price: Decimal,
+        current_price: Decimal,
+        unrealized_pnl: Decimal,
+        cost_basis: Decimal,
+    ):
+        """Sync position with IB portfolio data (quantity, avg cost, price)."""
+        await self.pool.execute(
+            """
+            UPDATE options_positions
+            SET quantity = $2, avg_fill_price = $3, current_price = $4,
+                unrealized_pnl = $5, cost_basis = $6, updated_at = NOW()
+            WHERE id = $1
+            """,
+            position_id,
+            quantity,
+            avg_fill_price,
+            current_price,
+            unrealized_pnl,
+            cost_basis,
+        )
+
     async def partial_close_position(
         self, position_id: int, new_quantity: int, realized_pnl: Decimal
     ):
@@ -707,6 +732,33 @@ class Database:
             position_id,
         )
         return dict(row) if row else None
+
+    async def update_review_execution(self, review_id: int, status: str) -> None:
+        """Mark a position review as executed with timestamp and status."""
+        await self.pool.execute(
+            """
+            UPDATE position_reviews
+            SET executed_at = NOW(), executed_status = $2
+            WHERE id = $1
+            """,
+            review_id,
+            status,
+        )
+
+    async def get_deferred_reviews(self) -> list[dict]:
+        """Get reviews that were deferred until market open."""
+        rows = await self.pool.fetch(
+            """
+            SELECT pr.*, p.status AS position_status
+            FROM position_reviews pr
+            JOIN options_positions p ON p.id = pr.position_id
+            WHERE pr.executed_status = 'deferred'
+              AND p.status = 'open'
+              AND pr.created_at > NOW() - INTERVAL '1 day'
+            ORDER BY pr.created_at ASC
+            """
+        )
+        return [dict(r) for r in rows]
 
     async def get_recent_reviews(self, position_id: int, limit: int = 5) -> list[dict]:
         """Get recent position reviews for trend tracking."""
