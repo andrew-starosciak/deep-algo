@@ -460,7 +460,8 @@ cmd_redeploy() {
     echo ""
 
     # Restart collector and timing services (the persistent services)
-    for svc in collector timing timing-5m; do
+    # NOTE: timing-5m excluded until calibrated with enough 5m data
+    for svc in collector timing; do
         info "Starting $svc..."
         ec2_start "$(_svc_name "$svc")" "$(_svc_pid "$svc")" "$(_svc_log "$svc")" "$(_svc_cmd "$svc")" "$(_svc_args "$svc")"
     done
