@@ -98,15 +98,22 @@ impl Default for ClobTimingConfig {
 impl ClobTimingConfig {
     /// Returns a config tuned for 5-minute markets.
     ///
-    /// 5m windows have faster price discovery (15-60s vs 150-300s for 15m),
-    /// so the observation window and displacement threshold are adjusted.
+    /// Calibrated from overnight data (2026-02-20, 672 settlements):
+    /// - Price discovery is delayed vs 15m: barely moves before 60s, ramps 60-170s
+    /// - 5c displacement at 60-150s: 73.5% accuracy, +$0.60/trade at $5
+    /// - BTC excluded: 62.5% accuracy insufficient to overcome 10% fee
+    /// - ETH+SOL+XRP: 76.9% win rate, +$0.83/trade
+    /// - Hours 2,7,10 UTC are -EV
     #[must_use]
     pub fn for_5min() -> Self {
         Self {
             market_duration: MarketDuration::FiveMin,
-            observation_start_secs: 15,
-            observation_end_secs: 60,
-            min_displacement: dec!(0.10),
+            coins: vec![Coin::Eth, Coin::Sol, Coin::Xrp],
+            observation_start_secs: 60,
+            observation_end_secs: 150,
+            min_displacement: dec!(0.05),
+            max_entry_price: dec!(0.75),
+            excluded_hours_utc: vec![2, 7, 10],
             ..Default::default()
         }
     }
@@ -600,11 +607,12 @@ mod tests {
     fn test_config_for_5min() {
         let config = ClobTimingConfig::for_5min();
         assert_eq!(config.market_duration, MarketDuration::FiveMin);
-        assert_eq!(config.observation_start_secs, 15);
-        assert_eq!(config.observation_end_secs, 60);
-        assert_eq!(config.min_displacement, dec!(0.10));
-        // Other fields inherit default
-        assert_eq!(config.max_entry_price, dec!(0.85));
+        assert_eq!(config.coins, vec![Coin::Eth, Coin::Sol, Coin::Xrp]);
+        assert_eq!(config.observation_start_secs, 60);
+        assert_eq!(config.observation_end_secs, 150);
+        assert_eq!(config.min_displacement, dec!(0.05));
+        assert_eq!(config.max_entry_price, dec!(0.75));
+        assert_eq!(config.excluded_hours_utc, vec![2, 7, 10]);
         assert_eq!(config.poll_interval_secs, 5);
     }
 

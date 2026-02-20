@@ -172,9 +172,9 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
 
     // Apply duration-specific defaults when user didn't explicitly set values
     let is_5m = market_duration == MarketDuration::FiveMin;
-    let observation_delay = args.observation_delay.unwrap_or(if is_5m { 15 } else { 150 });
-    let observation_end = args.observation_end.unwrap_or(if is_5m { 60 } else { 300 });
-    let min_displacement = args.min_displacement.unwrap_or(if is_5m { 0.10 } else { 0.15 });
+    let observation_delay = args.observation_delay.unwrap_or(if is_5m { 60 } else { 150 });
+    let observation_end = args.observation_end.unwrap_or(if is_5m { 150 } else { 300 });
+    let min_displacement = args.min_displacement.unwrap_or(if is_5m { 0.05 } else { 0.15 });
 
     // Connect to database if persistence is enabled
     let db_pool = if args.persist {
