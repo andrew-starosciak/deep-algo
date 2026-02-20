@@ -51,6 +51,10 @@ class _CronJob:
             return False
         if (now.hour, now.minute) < (self.hour, self.minute):
             return False
+        # Only fire within 30 min of scheduled time (prevents re-fire on restart)
+        scheduled = now.replace(hour=self.hour, minute=self.minute, second=0, microsecond=0)
+        if (now - scheduled).total_seconds() > 1800:
+            return False
         # Fire at most once per calendar day
         if self._last_fire == now.date():
             return False
