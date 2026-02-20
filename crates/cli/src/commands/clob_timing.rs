@@ -239,6 +239,7 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
         max_entry_price: Decimal::from_str(&format!("{:.2}", args.max_entry_price))
             .unwrap_or(dec!(0.85)),
         market_duration,
+        use_fak_primary: is_5m,
     };
 
     // Create runner

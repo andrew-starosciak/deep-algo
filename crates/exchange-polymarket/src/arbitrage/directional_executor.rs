@@ -112,6 +112,10 @@ pub struct DirectionalExecutorConfig {
 
     /// Market duration for settlement window calculations (default: 15m).
     pub market_duration: MarketDuration,
+
+    /// Use FAK as the primary order type instead of FOK.
+    /// Better for thin-liquidity markets (e.g., 5m) where partial fills beat zero fills.
+    pub use_fak_primary: bool,
 }
 
 impl Default for DirectionalExecutorConfig {
@@ -132,6 +136,7 @@ impl Default for DirectionalExecutorConfig {
             max_retries: 1,
             max_entry_price: dec!(0.85),
             market_duration: MarketDuration::FifteenMin,
+            use_fak_primary: false,
         }
     }
 }
@@ -708,12 +713,13 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
         let aggressive_price = ((signal.entry_price + self.config.buy_slippage) * dec!(100)).ceil() / dec!(100);
         let aggressive_price = aggressive_price.min(self.config.max_entry_price);
 
-        // Submit FOK buy order at slippage-adjusted price
-        let order = OrderParams::buy_fok(
-            &signal.entry_token_id,
-            aggressive_price,
-            shares,
-        );
+        // Submit buy order at slippage-adjusted price.
+        // FAK primary mode: better for thin-liquidity markets (partial fills > zero fills).
+        let order = if self.config.use_fak_primary {
+            OrderParams::buy_fak(&signal.entry_token_id, aggressive_price, shares)
+        } else {
+            OrderParams::buy_fok(&signal.entry_token_id, aggressive_price, shares)
+        };
 
         info!(
             coin = signal.coin,
@@ -742,7 +748,7 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
             }
         };
 
-        // Retry with FAK at more aggressive price if FOK was rejected
+        // Retry with FAK at more aggressive price if primary order was rejected
         if result.status == OrderStatus::Rejected && self.config.max_retries > 0 {
             for attempt in 1..=self.config.max_retries {
                 let retry_price = ((aggressive_price + self.config.buy_slippage * Decimal::from(attempt)) * dec!(100)).ceil() / dec!(100);
@@ -815,7 +821,8 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
             self.pending_settlements.push(trade.clone());
 
             // Persist to database
-            self.persist_trade(&trade, window_start_ms + 15 * 60 * 1000)
+            let window_duration_ms = self.config.market_duration.window_secs() as i64 * 1000;
+            self.persist_trade(&trade, window_start_ms + window_duration_ms)
                 .await;
 
             // Keep last 100 trades in history

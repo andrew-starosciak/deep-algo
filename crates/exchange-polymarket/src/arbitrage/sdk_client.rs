@@ -1048,6 +1048,18 @@ impl ClobClient {
                 return Ok(result);
             }
 
+            // FAK orders with zero matching liquidity return HTTP 400.
+            // Treat as a rejection (not an error) so retry logic can kick in.
+            if status.as_u16() == 400 && body.contains("no orders found to match with FAK") {
+                info!(body = %body, latency_ms = http_latency_ms, "FAK order not matched (no liquidity)");
+                let mut result = OrderResult::rejected(
+                    "fak-not-matched",
+                    format!("FAK not matched: {}", body),
+                );
+                result.latency_ms = Some(http_latency_ms);
+                return Ok(result);
+            }
+
             warn!(
                 http_status = status.as_u16(),
                 body = %body,
