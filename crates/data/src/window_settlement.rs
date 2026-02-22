@@ -7,14 +7,14 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
-/// A resolved 15-minute window settlement record.
+/// A resolved window settlement record.
 #[derive(Debug, Clone)]
 pub struct WindowSettlementRecord {
-    /// Start of the 15-minute window
+    /// Start of the window
     pub window_start: DateTime<Utc>,
     /// Coin slug (e.g. "btc", "eth")
     pub coin: String,
-    /// End of the 15-minute window
+    /// End of the window
     pub window_end: DateTime<Utc>,
     /// Resolved outcome: "UP" or "DOWN"
     pub outcome: String,
@@ -28,6 +28,8 @@ pub struct WindowSettlementRecord {
     pub settled_at: DateTime<Utc>,
     /// Session identifier for grouping
     pub session_id: Option<String>,
+    /// Window duration in seconds (300 for 5m, 900 for 15m)
+    pub window_duration_secs: i32,
 }
 
 /// Repository for window settlement persistence.
@@ -62,9 +64,9 @@ impl WindowSettlementRepository {
                     r#"
                     INSERT INTO window_settlements
                         (window_start, coin, window_end, outcome, settlement_source,
-                         gamma_slug, condition_id, settled_at, session_id)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                    ON CONFLICT (window_start, coin) DO NOTHING
+                         gamma_slug, condition_id, settled_at, session_id, window_duration_secs)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                    ON CONFLICT (window_start, coin, window_duration_secs) DO NOTHING
                     "#,
                 )
                 .bind(record.window_start)
@@ -76,6 +78,7 @@ impl WindowSettlementRepository {
                 .bind(&record.condition_id)
                 .bind(record.settled_at)
                 .bind(&record.session_id)
+                .bind(record.window_duration_secs)
                 .execute(&mut *tx)
                 .await?;
             }

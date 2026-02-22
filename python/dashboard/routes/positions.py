@@ -20,7 +20,17 @@ async def list_positions(
     db = request.app.state.db
     s = status if status != "all" else None
     rows = await db.get_all_positions(status=s)
-    return {"count": len(rows), "positions": [serialize_row(r) for r in rows]}
+    positions = [serialize_row(r) for r in rows]
+
+    # Attach add-on events to each position
+    ids = [r["id"] for r in rows]
+    add_events = await db.get_add_events_for_positions(ids)
+    for p in positions:
+        pid = p["id"]
+        events = add_events.get(pid, [])
+        p["add_events"] = [serialize_row(e) for e in events]
+
+    return {"count": len(positions), "positions": positions}
 
 
 @router.get("/positions/{position_id}")
@@ -30,3 +40,18 @@ async def get_position(request: Request, position_id: int):
     if not row:
         raise HTTPException(status_code=404, detail="Position not found")
     return serialize_row(row)
+
+
+@router.get("/positions/{position_id}/research")
+async def get_position_research(request: Request, position_id: int):
+    db = request.app.state.db
+    chain = await db.get_position_research_chain(position_id)
+    if not chain:
+        raise HTTPException(status_code=404, detail="Position not found")
+    return {
+        "position": serialize_row(chain["position"], parse_json=True),
+        "recommendation": serialize_row(chain["recommendation"], parse_json=True) if chain["recommendation"] else None,
+        "thesis": serialize_row(chain["thesis"], parse_json=True) if chain["thesis"] else None,
+        "research_summary": serialize_row(chain["research_summary"], parse_json=True) if chain["research_summary"] else None,
+        "reviews": [serialize_row(r, parse_json=True) for r in chain["reviews"]],
+    }

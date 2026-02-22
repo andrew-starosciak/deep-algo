@@ -1,14 +1,14 @@
 //! CLOB price snapshot collector.
 //!
 //! Polls the Gamma API every 5 seconds to capture current CLOB prices
-//! for all configured coins' 15-minute Up/Down markets.
+//! for all configured coins' Up/Down markets.
 
 use algo_trade_data::ClobPriceSnapshotRecord;
 use chrono::Utc;
 use tokio::sync::mpsc;
 
 use crate::gamma::GammaClient;
-use crate::models::Coin;
+use crate::models::{Coin, MarketDuration};
 
 /// Collector that fetches CLOB prices per-coin to guarantee correct coin attribution.
 ///
@@ -19,10 +19,11 @@ pub struct ClobPricePerCoinCollector {
     coins: Vec<Coin>,
     tx: mpsc::Sender<ClobPriceSnapshotRecord>,
     session_id: Option<String>,
+    duration: MarketDuration,
 }
 
 impl ClobPricePerCoinCollector {
-    /// Creates a new per-coin collector.
+    /// Creates a new per-coin collector for 15-minute markets (default).
     pub fn new(
         gamma: GammaClient,
         coins: Vec<Coin>,
@@ -33,7 +34,15 @@ impl ClobPricePerCoinCollector {
             coins,
             tx,
             session_id: None,
+            duration: MarketDuration::FifteenMin,
         }
+    }
+
+    /// Sets the market duration for this collector.
+    #[must_use]
+    pub fn with_duration(mut self, duration: MarketDuration) -> Self {
+        self.duration = duration;
+        self
     }
 
     /// Sets an optional session ID for tagging snapshots.
@@ -53,7 +62,7 @@ impl ClobPricePerCoinCollector {
             let now = Utc::now();
 
             for coin in &self.coins {
-                match self.gamma.get_current_15min_market(*coin).await {
+                match self.gamma.get_current_market(*coin, self.duration).await {
                     Ok(market) => {
                         let up_token = match market.up_token() {
                             Some(t) => t,
@@ -72,6 +81,7 @@ impl ClobPricePerCoinCollector {
                             up_token_id: up_token.token_id.clone(),
                             down_token_id: down_token.token_id.clone(),
                             session_id: self.session_id.clone(),
+                            market_type: self.duration.slug_label().to_string(),
                         };
 
                         if self.tx.send(record).await.is_err() {
@@ -82,6 +92,7 @@ impl ClobPricePerCoinCollector {
                     Err(e) => {
                         tracing::warn!(
                             coin = coin.slug_prefix(),
+                            duration = %self.duration,
                             error = %e,
                             "Failed to fetch CLOB price for coin"
                         );
@@ -89,7 +100,11 @@ impl ClobPricePerCoinCollector {
                 }
             }
 
-            tracing::debug!(coins = self.coins.len(), "Collected CLOB price snapshots");
+            tracing::debug!(
+                coins = self.coins.len(),
+                duration = %self.duration,
+                "Collected CLOB price snapshots"
+            );
         }
     }
 }

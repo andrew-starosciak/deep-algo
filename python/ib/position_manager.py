@@ -160,18 +160,21 @@ class PositionManager:
             if db_pos["id"] not in seen_db_ids:
                 con_id = db_pos.get("ib_con_id")
                 if con_id and con_id not in ib_con_ids:
+                    # Use last tracked unrealized P&L as realized (best available)
+                    pnl = Decimal(str(db_pos.get("unrealized_pnl") or 0))
                     await self.db.close_position(
-                        db_pos["id"], "external", Decimal("0")
+                        db_pos["id"], "external", pnl
                     )
                     logger.info(
-                        "Closed stale position %d (no longer in IB)", db_pos["id"]
+                        "Closed stale position %d (no longer in IB), realized_pnl=%s",
+                        db_pos["id"], pnl,
                     )
                     # Record outcome on the originating thesis
                     try:
                         thesis_id = await self.db.get_thesis_id_for_position(db_pos["id"])
                         if thesis_id:
                             await self.db.update_thesis_outcome(
-                                thesis_id, realized_pnl=Decimal("0"),
+                                thesis_id, realized_pnl=pnl,
                                 close_reason="external", position_id=db_pos["id"],
                             )
                     except Exception:

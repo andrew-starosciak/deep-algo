@@ -1,6 +1,6 @@
 //! Window settlement collector.
 //!
-//! Polls the Gamma API every 30 seconds to check for resolved 15-minute
+//! Polls the Gamma API every 30 seconds to check for resolved
 //! market windows and records the settlement outcome.
 
 use algo_trade_data::WindowSettlementRecord;
@@ -9,20 +9,21 @@ use std::collections::HashSet;
 use tokio::sync::mpsc;
 
 use crate::gamma::GammaClient;
-use crate::models::Coin;
+use crate::models::{Coin, MarketDuration};
 
-/// Collector that polls for resolved 15-minute window settlements.
+/// Collector that polls for resolved window settlements.
 pub struct WindowSettlementCollector {
     gamma: GammaClient,
     coins: Vec<Coin>,
     tx: mpsc::Sender<WindowSettlementRecord>,
     session_id: Option<String>,
+    duration: MarketDuration,
     /// Set of (coin_slug, window_start_ts) already settled — avoids duplicates.
     settled: HashSet<(String, i64)>,
 }
 
 impl WindowSettlementCollector {
-    /// Creates a new settlement collector.
+    /// Creates a new settlement collector for 15-minute markets (default).
     pub fn new(
         gamma: GammaClient,
         coins: Vec<Coin>,
@@ -33,8 +34,16 @@ impl WindowSettlementCollector {
             coins,
             tx,
             session_id: None,
+            duration: MarketDuration::FifteenMin,
             settled: HashSet::new(),
         }
+    }
+
+    /// Sets the market duration for this collector.
+    #[must_use]
+    pub fn with_duration(mut self, duration: MarketDuration) -> Self {
+        self.duration = duration;
+        self
     }
 
     /// Sets an optional session ID for tagging records.
@@ -59,17 +68,18 @@ impl WindowSettlementCollector {
 
     /// Checks all recent closed windows for settlements.
     async fn check_settlements(&mut self, now: DateTime<Utc>) {
-        // Check the last 2 hours of windows (8 windows per coin)
-        let window_count = 8;
+        let window_secs = self.duration.window_secs();
+        // Look back ~2 hours: 8 windows for 15m, 24 windows for 5m
+        let window_count: i64 = 7200 / window_secs;
 
         for coin in self.coins.clone() {
             for i in 1..=window_count {
-                // Calculate window boundaries: each window is 15 minutes
-                let window_end_approx = now - Duration::minutes(15 * (i - 1));
-                let window_start_ts = GammaClient::calculate_window_timestamp(
-                    window_end_approx - Duration::minutes(15),
+                let window_end_approx = now - Duration::seconds(window_secs * (i - 1));
+                let window_start_ts = GammaClient::calculate_window_timestamp_for(
+                    window_end_approx - Duration::seconds(window_secs),
+                    self.duration,
                 );
-                let window_end_ts = window_start_ts + 900; // 15 minutes in seconds
+                let window_end_ts = window_start_ts + window_secs;
 
                 let window_start =
                     DateTime::from_timestamp(window_start_ts, 0).unwrap_or(now);
@@ -89,14 +99,20 @@ impl WindowSettlementCollector {
                 }
 
                 // Query Gamma API for outcome
-                match self.gamma.get_market_outcome(coin, window_end).await {
+                match self
+                    .gamma
+                    .get_market_outcome_for(coin, window_end, self.duration)
+                    .await
+                {
                     Ok(Some(outcome)) => {
-                        // Get slug and condition_id for metadata
-                        let slug =
-                            GammaClient::generate_event_slug(coin, window_start_ts);
+                        let slug = GammaClient::generate_event_slug_for(
+                            coin,
+                            window_start_ts,
+                            self.duration,
+                        );
                         let condition_id = self
                             .gamma
-                            .get_15min_event(coin, window_start)
+                            .get_event(coin, window_start, self.duration)
                             .await
                             .ok()
                             .and_then(|event| {
@@ -116,6 +132,7 @@ impl WindowSettlementCollector {
                             condition_id,
                             settled_at: Utc::now(),
                             session_id: self.session_id.clone(),
+                            window_duration_secs: window_secs as i32,
                         };
 
                         if self.tx.send(record).await.is_err() {
@@ -129,14 +146,15 @@ impl WindowSettlementCollector {
 
                         tracing::info!(
                             coin = coin.slug_prefix(),
+                            duration = %self.duration,
                             window_start = %window_start,
                             "Recorded window settlement"
                         );
                     }
                     Ok(None) => {
-                        // Not yet resolved — will retry next cycle
                         tracing::debug!(
                             coin = coin.slug_prefix(),
+                            duration = %self.duration,
                             window_start = %window_start,
                             "Window not yet resolved"
                         );
@@ -144,6 +162,7 @@ impl WindowSettlementCollector {
                     Err(e) => {
                         tracing::warn!(
                             coin = coin.slug_prefix(),
+                            duration = %self.duration,
                             window_start = %window_start,
                             error = %e,
                             "Failed to check settlement"

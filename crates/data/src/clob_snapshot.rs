@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use sqlx::PgPool;
 
-/// A snapshot of CLOB prices for a single coin's 15-minute market.
+/// A snapshot of CLOB prices for a single coin's Up/Down market.
 #[derive(Debug, Clone)]
 pub struct ClobPriceSnapshotRecord {
     /// Snapshot timestamp
@@ -25,6 +25,8 @@ pub struct ClobPriceSnapshotRecord {
     pub down_token_id: String,
     /// Session identifier for grouping snapshots
     pub session_id: Option<String>,
+    /// Market type label (e.g. "5m", "15m")
+    pub market_type: String,
 }
 
 /// Repository for CLOB price snapshot persistence.
@@ -59,9 +61,9 @@ impl ClobPriceSnapshotRepository {
                     r#"
                     INSERT INTO clob_price_snapshots
                         (timestamp, coin, up_price, down_price,
-                         up_token_id, down_token_id, session_id)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7)
-                    ON CONFLICT (timestamp, coin) DO NOTHING
+                         up_token_id, down_token_id, session_id, market_type)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                    ON CONFLICT (timestamp, coin, market_type) DO NOTHING
                     "#,
                 )
                 .bind(record.timestamp)
@@ -71,6 +73,7 @@ impl ClobPriceSnapshotRepository {
                 .bind(&record.up_token_id)
                 .bind(&record.down_token_id)
                 .bind(&record.session_id)
+                .bind(&record.market_type)
                 .execute(&mut *tx)
                 .await?;
             }

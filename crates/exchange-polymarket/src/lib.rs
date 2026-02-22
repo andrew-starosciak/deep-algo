@@ -47,7 +47,7 @@ pub mod window_settlement_collector;
 // Re-export main types
 pub use client::PolymarketClient;
 pub use gamma::GammaClient;
-pub use models::{Coin, GammaEvent, GammaMarket, Market, MarketFilter, Price, Token};
+pub use models::{Coin, GammaEvent, GammaMarket, Market, MarketDuration, MarketFilter, Price, Token};
 pub use odds_collector::{
     deduplicate_markets, filter_btc_markets, OddsCollector, OddsCollectorConfig,
     OddsCollectorEvent, OddsCollectorStats,

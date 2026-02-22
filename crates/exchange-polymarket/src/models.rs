@@ -233,10 +233,65 @@ pub struct RawToken {
 }
 
 // ============================================================================
-// Gamma API Types (for 15-minute market discovery)
+// Market Duration
 // ============================================================================
 
-/// Supported coins for 15-minute markets.
+/// Duration of a crypto Up/Down market window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum MarketDuration {
+    /// 5-minute window (300 seconds)
+    FiveMin,
+    /// 15-minute window (900 seconds)
+    FifteenMin,
+}
+
+impl MarketDuration {
+    /// Returns the window duration in seconds.
+    #[must_use]
+    pub fn window_secs(&self) -> i64 {
+        match self {
+            MarketDuration::FiveMin => 300,
+            MarketDuration::FifteenMin => 900,
+        }
+    }
+
+    /// Returns the slug label used in Gamma API event slugs.
+    #[must_use]
+    pub fn slug_label(&self) -> &'static str {
+        match self {
+            MarketDuration::FiveMin => "5m",
+            MarketDuration::FifteenMin => "15m",
+        }
+    }
+
+    /// Returns all supported durations.
+    #[must_use]
+    pub fn all() -> &'static [MarketDuration] {
+        &[MarketDuration::FiveMin, MarketDuration::FifteenMin]
+    }
+
+    /// Parses a duration from a string like "5m" or "15m".
+    #[must_use]
+    pub fn from_str(s: &str) -> Option<MarketDuration> {
+        match s.trim().to_lowercase().as_str() {
+            "5m" | "5min" => Some(MarketDuration::FiveMin),
+            "15m" | "15min" => Some(MarketDuration::FifteenMin),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for MarketDuration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.slug_label())
+    }
+}
+
+// ============================================================================
+// Gamma API Types (for crypto market discovery)
+// ============================================================================
+
+/// Supported coins for crypto Up/Down markets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Coin {
     Btc,
@@ -928,5 +983,43 @@ mod tests {
         assert!(!market.is_15min_market());
         assert!(market.up_token().is_none());
         assert!(market.down_token().is_none());
+    }
+
+    // ========== MarketDuration Tests ==========
+
+    #[test]
+    fn test_market_duration_window_secs() {
+        assert_eq!(MarketDuration::FiveMin.window_secs(), 300);
+        assert_eq!(MarketDuration::FifteenMin.window_secs(), 900);
+    }
+
+    #[test]
+    fn test_market_duration_slug_label() {
+        assert_eq!(MarketDuration::FiveMin.slug_label(), "5m");
+        assert_eq!(MarketDuration::FifteenMin.slug_label(), "15m");
+    }
+
+    #[test]
+    fn test_market_duration_all() {
+        let all = MarketDuration::all();
+        assert_eq!(all.len(), 2);
+        assert!(all.contains(&MarketDuration::FiveMin));
+        assert!(all.contains(&MarketDuration::FifteenMin));
+    }
+
+    #[test]
+    fn test_market_duration_from_str() {
+        assert_eq!(MarketDuration::from_str("5m"), Some(MarketDuration::FiveMin));
+        assert_eq!(MarketDuration::from_str("15m"), Some(MarketDuration::FifteenMin));
+        assert_eq!(MarketDuration::from_str("5min"), Some(MarketDuration::FiveMin));
+        assert_eq!(MarketDuration::from_str("15min"), Some(MarketDuration::FifteenMin));
+        assert_eq!(MarketDuration::from_str("1h"), None);
+        assert_eq!(MarketDuration::from_str(""), None);
+    }
+
+    #[test]
+    fn test_market_duration_display() {
+        assert_eq!(format!("{}", MarketDuration::FiveMin), "5m");
+        assert_eq!(format!("{}", MarketDuration::FifteenMin), "15m");
     }
 }

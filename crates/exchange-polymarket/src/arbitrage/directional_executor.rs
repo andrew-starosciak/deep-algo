@@ -1304,11 +1304,13 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
                 pnl = $2,
                 settled_at = NOW()
             WHERE trade_id = $3
+              AND session_id = $4
             "#,
         )
         .bind(won)
         .bind(pnl)
         .bind(trade_id)
+        .bind(&self.session_id)
         .execute(pool)
         .await;
 

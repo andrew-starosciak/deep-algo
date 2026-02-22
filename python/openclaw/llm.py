@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import subprocess
+from pathlib import Path
 from typing import TypeVar
 
 from pydantic import BaseModel
@@ -108,6 +109,7 @@ Your response must be parseable as JSON directly."""
                 capture_output=True,
                 text=True,
                 timeout=120,
+                cwd=Path.home(),
             )
 
             if result.returncode != 0:

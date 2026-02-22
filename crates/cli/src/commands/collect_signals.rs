@@ -78,6 +78,11 @@ pub struct CollectSignalsArgs {
     #[arg(long, default_value = "btc,eth,sol,xrp")]
     pub coins: String,
 
+    /// Market durations to collect (comma-separated, e.g., "5m,15m").
+    /// Spawns separate CLOB price and settlement collectors per duration.
+    #[arg(long, default_value = "15m")]
+    pub durations: String,
+
     /// Enable composite signal computation and persistence.
     /// Spawns a SignalAggregator (7-signal composite) per coin and writes
     /// signal snapshots to the database every 15 seconds.
@@ -306,7 +311,7 @@ pub async fn run_collect_signals(args: CollectSignalsArgs) -> Result<()> {
         TradeTickRepository, WindowSettlementRecord, WindowSettlementRepository,
     };
     use algo_trade_polymarket::{
-        ClobPricePerCoinCollector, GammaClient, OddsCollector, OddsCollectorConfig,
+        ClobPricePerCoinCollector, GammaClient, MarketDuration, OddsCollector, OddsCollectorConfig,
         PolymarketClient, WindowSettlementCollector,
     };
     use algo_trade_signals::{
@@ -327,11 +332,25 @@ pub async fn run_collect_signals(args: CollectSignalsArgs) -> Result<()> {
         .filter_map(|s| algo_trade_polymarket::models::Coin::from_slug(s.trim()))
         .collect();
 
+    let durations: Vec<MarketDuration> = args
+        .durations
+        .split(',')
+        .filter_map(|s| MarketDuration::from_str(s.trim()))
+        .collect();
+
+    if durations.is_empty() {
+        return Err(anyhow!(
+            "No valid durations parsed from '{}'. Use 5m, 15m",
+            args.durations
+        ));
+    }
+
     tracing::info!(
-        "Starting signal collection for {:?} duration with sources: {:?}, coins: {:?}",
+        "Starting signal collection for {:?} duration with sources: {:?}, coins: {:?}, market durations: {:?}",
         duration,
         sources.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
         coins.iter().map(|c| c.slug_prefix()).collect::<Vec<_>>(),
+        durations.iter().map(|d| d.slug_label()).collect::<Vec<_>>(),
     );
 
     // Get database URL
@@ -564,43 +583,64 @@ pub async fn run_collect_signals(args: CollectSignalsArgs) -> Result<()> {
             }
 
             Source::ClobPrices => {
+                // Spawn one CLOB price collector per duration, all sharing one DB writer
                 let (tx, rx) = mpsc::channel::<ClobPriceSnapshotRecord>(CHANNEL_SIZE);
-                let gamma = GammaClient::new();
                 let shutdown = shutdown.clone();
                 let health = health_stats.clone();
 
-                // Spawn per-coin CLOB price collector
-                let collector_coins = coins.clone();
-                let mut collector = ClobPricePerCoinCollector::new(gamma, collector_coins, tx);
-                handles.push(tokio::spawn(async move {
-                    if let Err(e) = collector.run().await {
-                        tracing::error!("CLOB price collector error: {}", e);
-                    }
-                }));
+                for dur in &durations {
+                    let gamma = GammaClient::new();
+                    let collector_coins = coins.clone();
+                    let collector_tx = tx.clone();
+                    let dur = *dur;
+                    let mut collector =
+                        ClobPricePerCoinCollector::new(gamma, collector_coins, collector_tx)
+                            .with_duration(dur);
+                    handles.push(tokio::spawn(async move {
+                        if let Err(e) = collector.run().await {
+                            tracing::error!(
+                                duration = %dur,
+                                "CLOB price collector error: {}", e
+                            );
+                        }
+                    }));
+                    tracing::info!(duration = %dur, "Started CLOB price collector");
+                }
+                // Drop the original sender so the writer can detect all collectors done
+                drop(tx);
 
                 // Spawn database writer
                 let repo = clob_snapshot_repo.clone();
                 handles.push(tokio::spawn(async move {
                     run_database_writer(rx, repo, shutdown, health, Source::ClobPrices).await;
                 }));
-
-                tracing::info!("Started CLOB price collector");
             }
 
             Source::WindowSettlements => {
+                // Spawn one settlement collector per duration, all sharing one DB writer
                 let (tx, rx) = mpsc::channel::<WindowSettlementRecord>(CHANNEL_SIZE);
-                let gamma = GammaClient::new();
                 let shutdown = shutdown.clone();
                 let health = health_stats.clone();
 
-                // Spawn settlement collector
-                let collector_coins = coins.clone();
-                let mut collector = WindowSettlementCollector::new(gamma, collector_coins, tx);
-                handles.push(tokio::spawn(async move {
-                    if let Err(e) = collector.run().await {
-                        tracing::error!("Window settlement collector error: {}", e);
-                    }
-                }));
+                for dur in &durations {
+                    let gamma = GammaClient::new();
+                    let collector_coins = coins.clone();
+                    let collector_tx = tx.clone();
+                    let dur = *dur;
+                    let mut collector =
+                        WindowSettlementCollector::new(gamma, collector_coins, collector_tx)
+                            .with_duration(dur);
+                    handles.push(tokio::spawn(async move {
+                        if let Err(e) = collector.run().await {
+                            tracing::error!(
+                                duration = %dur,
+                                "Window settlement collector error: {}", e
+                            );
+                        }
+                    }));
+                    tracing::info!(duration = %dur, "Started window settlement collector");
+                }
+                drop(tx);
 
                 // Spawn database writer
                 let repo = window_settlement_repo.clone();
@@ -608,8 +648,6 @@ pub async fn run_collect_signals(args: CollectSignalsArgs) -> Result<()> {
                     run_database_writer(rx, repo, shutdown, health, Source::WindowSettlements)
                         .await;
                 }));
-
-                tracing::info!("Started window settlement collector");
             }
         }
     }
@@ -1165,6 +1203,7 @@ mod tests {
                 .to_string(),
             symbol: "btcusdt".to_string(),
             coins: "btc,eth,sol,xrp".to_string(),
+            durations: "15m".to_string(),
             signals: false,
             db_url: None,
             news_api_key: None,

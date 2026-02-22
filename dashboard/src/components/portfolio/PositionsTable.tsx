@@ -1,6 +1,7 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
 import Card from "@/components/ui/Card";
 import Badge from "@/components/ui/Badge";
 import { usePositions, useRecommendations } from "@/lib/hooks";
@@ -102,9 +103,10 @@ type PositionItem = NonNullable<
 
 // --- Open Positions ---
 
-type OpenSortKey = "ticker" | "strike" | "expiry" | "qty" | "cost" | "current" | "pnl" | "pnlPct" | "dte";
+type OpenSortKey = "ticker" | "strike" | "expiry" | "qty" | "cost" | "current" | "exposure" | "pnl" | "pnlPct" | "dte";
 
 function OpenPositionRows({ positions }: { positions: PositionItem[] }) {
+  const router = useRouter();
   const { sortKey, sortDir, toggle } = useSortState<OpenSortKey>("ticker");
 
   const enriched = useMemo(
@@ -134,6 +136,7 @@ function OpenPositionRows({ positions }: { positions: PositionItem[] }) {
         case "qty": return m * (a.quantity - b.quantity);
         case "cost": return m * (a.cost - b.cost);
         case "current": return m * (parseFloat(a.current_price) - parseFloat(b.current_price));
+        case "exposure": return m * (a.cost - b.cost);
         case "pnl": return m * (a.totalPnL - b.totalPnL);
         case "pnlPct": return m * (a.totalPct - b.totalPct);
         case "dte": return m * (a.dte - b.dte);
@@ -174,68 +177,95 @@ function OpenPositionRows({ positions }: { positions: PositionItem[] }) {
             {h("qty", "Qty", "right")}
             {h("cost", "Avg Cost", "right")}
             {h("current", "Current", "right")}
+            {h("exposure", "Exposure", "right")}
             {h("pnl", "P&L", "right")}
             {h("pnlPct", "P&L %", "right")}
             {h("dte", "DTE", "right")}
           </tr>
         </thead>
         <tbody>
-          {sorted.map((p) => (
-            <tr
-              key={p.id}
-              className="border-t border-border/50 hover:bg-bg-hover"
-            >
-              <td className="py-2 px-2 font-medium">{p.ticker}</td>
-              <td className="py-2 px-2">
-                <Badge
-                  label={p.right.toUpperCase()}
-                  variant={p.right === "call" ? "profit" : "loss"}
-                />
-              </td>
-              <td className="py-2 px-2 text-right">{formatCurrency(p.strike)}</td>
-              <td className="py-2 px-2">{formatDate(p.expiry)}</td>
-              <td className="py-2 px-2 text-right">{p.quantity}</td>
-              <td className="py-2 px-2 text-right">
-                {formatCurrency(p.avg_fill_price)}
-              </td>
-              <td className="py-2 px-2 text-right">
-                {formatCurrency(p.current_price)}
-              </td>
-              <td className="py-2 px-2 text-right">
-                <span className={getPnLColor(p.unrealized)}>
-                  {formatPnL(p.unrealized)}
-                </span>
-                {p.hasRealized && (
-                  <div className={`text-xs ${getPnLColor(p.realized)}`}>
-                    {formatPnL(p.realized)} realized
-                  </div>
-                )}
-              </td>
-              <td className="py-2 px-2 text-right">
-                {p.hasRealized ? (
-                  <>
-                    <span className={getPnLColor(p.totalPnL)}>
-                      {p.totalPct >= 0 ? "+" : ""}{p.totalPct.toFixed(1)}%
+          {sorted.map((p) => {
+            const addEvents = (p as PositionItem & { add_events?: { id: number; created_at: string; reasoning: string }[] }).add_events;
+            return (
+              <Fragment key={p.id}>
+                <tr
+                  className="border-t border-border/50 hover:bg-bg-hover cursor-pointer"
+                  onClick={() => router.push(`/position?id=${p.id}`)}
+                >
+                  <td className="py-2 px-2 font-medium">{p.ticker}</td>
+                  <td className="py-2 px-2">
+                    <Badge
+                      label={p.right.toUpperCase()}
+                      variant={p.right === "call" ? "profit" : "loss"}
+                    />
+                  </td>
+                  <td className="py-2 px-2 text-right">{formatCurrency(p.strike)}</td>
+                  <td className="py-2 px-2">{formatDate(p.expiry)}</td>
+                  <td className="py-2 px-2 text-right">{p.quantity}</td>
+                  <td className="py-2 px-2 text-right">
+                    {formatCurrency(p.avg_fill_price)}
+                  </td>
+                  <td className="py-2 px-2 text-right">
+                    {formatCurrency(p.current_price)}
+                  </td>
+                  <td className="py-2 px-2 text-right">
+                    {formatCurrency(p.cost)}
+                  </td>
+                  <td className="py-2 px-2 text-right">
+                    <span className={getPnLColor(p.unrealized)}>
+                      {formatPnL(p.unrealized)}
                     </span>
-                    <div className="text-xs text-text-secondary">
-                      {p.pnlPct >= 0 ? "+" : ""}{p.pnlPct.toFixed(1)}% open
-                    </div>
-                  </>
-                ) : (
-                  <span className={getPnLColor(p.pnlPct)}>
-                    {p.pnlPct >= 0 ? "+" : ""}{p.pnlPct.toFixed(1)}%
-                  </span>
-                )}
-              </td>
-              <td
-                className={`py-2 px-2 text-right ${
-                  p.dte <= 7 ? "text-loss" : "text-text-secondary"
-                }`}
-              >
-                {p.dte}d
-              </td>
-            </tr>
-          ))}
+                    {p.hasRealized && (
+                      <div className={`text-xs ${getPnLColor(p.realized)}`}>
+                        {formatPnL(p.realized)} realized
+                      </div>
+                    )}
+                  </td>
+                  <td className="py-2 px-2 text-right">
+                    {p.hasRealized ? (
+                      <>
+                        <span className={getPnLColor(p.totalPnL)}>
+                          {p.totalPct >= 0 ? "+" : ""}{p.totalPct.toFixed(1)}%
+                        </span>
+                        <div className="text-xs text-text-secondary">
+                          {p.pnlPct >= 0 ? "+" : ""}{p.pnlPct.toFixed(1)}% open
+                        </div>
+                      </>
+                    ) : (
+                      <span className={getPnLColor(p.pnlPct)}>
+                        {p.pnlPct >= 0 ? "+" : ""}{p.pnlPct.toFixed(1)}%
+                      </span>
+                    )}
+                  </td>
+                  <td
+                    className={`py-2 px-2 text-right ${
+                      p.dte <= 7 ? "text-loss" : "text-text-secondary"
+                    }`}
+                  >
+                    {p.dte}d
+                  </td>
+                </tr>
+                {addEvents && addEvents.length > 0 && addEvents.map((ev) => (
+                  <tr
+                    key={`add-${ev.id}`}
+                    className="hover:bg-bg-hover cursor-pointer"
+                    onClick={() => router.push(`/position?id=${p.id}#reviews`)}
+                  >
+                    <td colSpan={11} className="py-1 px-2 pl-6 text-xs text-text-secondary">
+                      <span className="text-accent mr-1">+ADD</span>
+                      {formatDateTime(ev.created_at)}
+                      {ev.reasoning && (
+                        <span className="ml-2 italic truncate inline-block max-w-[300px] align-bottom">
+                          &ldquo;{ev.reasoning.slice(0, 80)}{ev.reasoning.length > 80 ? "..." : ""}&rdquo;
+                        </span>
+                      )}
+                      <span className="ml-2 text-accent hover:underline">View &rarr;</span>
+                    </td>
+                  </tr>
+                ))}
+              </Fragment>
+            );
+          })}
         </tbody>
       </table>
     </div>
@@ -244,9 +274,10 @@ function OpenPositionRows({ positions }: { positions: PositionItem[] }) {
 
 // --- Closed Positions ---
 
-type ClosedSortKey = "ticker" | "strike" | "expiry" | "qty" | "realized" | "reason" | "closed";
+type ClosedSortKey = "ticker" | "strike" | "expiry" | "qty" | "cost" | "realized" | "reason" | "closed";
 
 function ClosedPositionRows({ positions }: { positions: PositionItem[] }) {
+  const router = useRouter();
   const { sortKey, sortDir, toggle } = useSortState<ClosedSortKey>("closed", "desc");
 
   const sorted = useMemo(() => {
@@ -258,6 +289,7 @@ function ClosedPositionRows({ positions }: { positions: PositionItem[] }) {
         case "strike": return m * (parseFloat(a.strike) - parseFloat(b.strike));
         case "expiry": return m * a.expiry.localeCompare(b.expiry);
         case "qty": return m * (a.quantity - b.quantity);
+        case "cost": return m * (parseFloat(a.cost_basis) - parseFloat(b.cost_basis));
         case "realized": return m * (parseFloat(a.realized_pnl) - parseFloat(b.realized_pnl));
         case "reason": return m * (a.close_reason || "").localeCompare(b.close_reason || "");
         case "closed": return m * (a.closed_at || "").localeCompare(b.closed_at || "");
@@ -297,6 +329,7 @@ function ClosedPositionRows({ positions }: { positions: PositionItem[] }) {
             {h("expiry", "Expiry")}
             {h("qty", "Qty", "right")}
             <th className="text-right py-2 px-2">Entry</th>
+            {h("cost", "Cost", "right")}
             {h("realized", "Realized P&L", "right")}
             {h("reason", "Reason")}
             {h("closed", "Closed")}
@@ -305,12 +338,15 @@ function ClosedPositionRows({ positions }: { positions: PositionItem[] }) {
         <tbody>
           {sorted.map((p) => {
             const realized = parseFloat(p.realized_pnl);
+            const origQty = p.original_quantity ?? p.quantity;
+            const originalCost = origQty * parseFloat(p.avg_fill_price) * 100;
             const reason = p.close_reason || "—";
 
             return (
               <tr
                 key={p.id}
-                className="border-t border-border/50 hover:bg-bg-hover"
+                className="border-t border-border/50 hover:bg-bg-hover cursor-pointer"
+                onClick={() => router.push(`/position?id=${p.id}`)}
               >
                 <td className="py-2 px-2 font-medium">{p.ticker}</td>
                 <td className="py-2 px-2">
@@ -324,6 +360,9 @@ function ClosedPositionRows({ positions }: { positions: PositionItem[] }) {
                 <td className="py-2 px-2 text-right">{p.quantity}</td>
                 <td className="py-2 px-2 text-right">
                   {formatCurrency(p.avg_fill_price)}
+                </td>
+                <td className="py-2 px-2 text-right">
+                  {formatCurrency(originalCost)}
                 </td>
                 <td className={`py-2 px-2 text-right ${getPnLColor(realized)}`}>
                   {formatPnL(realized)}
