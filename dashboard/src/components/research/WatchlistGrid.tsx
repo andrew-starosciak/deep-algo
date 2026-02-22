@@ -4,13 +4,15 @@ import Link from "next/link";
 import Card from "@/components/ui/Card";
 import Badge from "@/components/ui/Badge";
 import ScoreGauge from "./ScoreGauge";
-import { useWatchlist, useTheses } from "@/lib/hooks";
+import ReviewCard from "./ReviewCard";
+import { useWatchlist, useTheses, useReviews } from "@/lib/hooks";
 import { formatDate } from "@/lib/utils";
-import type { Thesis } from "@/lib/types";
+import type { Thesis, TickerReview } from "@/lib/types";
 
 export default function WatchlistGrid() {
   const { data: wlData } = useWatchlist();
   const { data: thesesData } = useTheses();
+  const { data: reviewsData } = useReviews();
 
   if (!wlData?.watchlist?.length) {
     return (
@@ -28,20 +30,31 @@ export default function WatchlistGrid() {
     }
   }
 
-  // Split into tickers with research vs without
-  const withResearch = wlData.watchlist.filter((w) =>
+  // Build a map of ticker -> latest review (for tickers without theses)
+  const latestReview = new Map<string, TickerReview>();
+  for (const r of reviewsData?.reviews || []) {
+    if (!latestReview.has(r.ticker)) {
+      latestReview.set(r.ticker, r);
+    }
+  }
+
+  // Three-way split: thesis tickers → review tickers → awaiting research
+  const withThesis = wlData.watchlist.filter((w) =>
     latestThesis.has(w.ticker)
   );
+  const withReview = wlData.watchlist.filter(
+    (w) => !latestThesis.has(w.ticker) && latestReview.has(w.ticker)
+  );
   const withoutResearch = wlData.watchlist.filter(
-    (w) => !latestThesis.has(w.ticker)
+    (w) => !latestThesis.has(w.ticker) && !latestReview.has(w.ticker)
   );
 
   return (
     <div className="flex flex-col gap-6">
-      {/* Active research — full cards */}
-      {withResearch.length > 0 && (
+      {/* Active research — full thesis cards */}
+      {withThesis.length > 0 && (
         <div className="flex flex-col gap-4">
-          {withResearch.map((item) => {
+          {withThesis.map((item) => {
             const thesis = latestThesis.get(item.ticker)!;
             const scores =
               typeof thesis.scores === "string"
@@ -193,6 +206,25 @@ export default function WatchlistGrid() {
                     )}
                   </div>
                 </Card>
+              </Link>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Position reviews — for tickers with reviews but no thesis */}
+      {withReview.length > 0 && (
+        <div className="flex flex-col gap-4">
+          {withReview.map((item) => {
+            const review = latestReview.get(item.ticker)!;
+            return (
+              <Link
+                key={item.ticker}
+                href={`/research?ticker=${item.ticker}`}
+              >
+                <div className="hover:bg-bg-hover cursor-pointer transition-colors rounded-lg">
+                  <ReviewCard review={review} showTicker expanded />
+                </div>
               </Link>
             );
           })}

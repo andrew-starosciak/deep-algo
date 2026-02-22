@@ -33,6 +33,28 @@ async def theses_for_ticker(request: Request, ticker: str):
     }
 
 
+@router.get("/reviews")
+async def list_reviews(
+    request: Request,
+    ticker: str | None = None,
+    limit: int = Query(default=50, ge=1, le=500),
+):
+    db = request.app.state.db
+    rows = await db.get_reviews_by_ticker(ticker=ticker, limit=limit)
+    return {"count": len(rows), "reviews": [serialize_row(r, parse_json=True) for r in rows]}
+
+
+@router.get("/reviews/{ticker}")
+async def reviews_for_ticker(request: Request, ticker: str):
+    db = request.app.state.db
+    rows = await db.get_reviews_by_ticker(ticker=ticker.upper(), limit=100)
+    return {
+        "ticker": ticker.upper(),
+        "count": len(rows),
+        "reviews": [serialize_row(r, parse_json=True) for r in rows],
+    }
+
+
 @router.get("/recommendations")
 async def list_recommendations(request: Request, status: str = "all"):
     db = request.app.state.db

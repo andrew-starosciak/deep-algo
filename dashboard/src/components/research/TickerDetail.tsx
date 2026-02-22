@@ -2,8 +2,9 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { useTickerTheses, useRecommendations } from "@/lib/hooks";
+import { useTickerTheses, useTickerReviews, useRecommendations } from "@/lib/hooks";
 import ThesisCard from "./ThesisCard";
+import ReviewCard from "./ReviewCard";
 import Card from "@/components/ui/Card";
 import Badge from "@/components/ui/Badge";
 import { formatCurrency, formatDate } from "@/lib/utils";
@@ -17,6 +18,7 @@ interface Props {
 export default function TickerDetail({ ticker }: Props) {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const { data: thesesData, isLoading } = useTickerTheses(ticker);
+  const { data: reviewsData } = useTickerReviews(ticker);
   const { data: recsData } = useRecommendations();
 
   const tickerRecs =
@@ -123,6 +125,20 @@ export default function TickerDetail({ ticker }: Props) {
           </div>
         )}
       </div>
+
+      {/* Position reviews */}
+      {reviewsData && reviewsData.reviews.length > 0 && (
+        <div>
+          <h2 className="text-sm font-medium text-text-secondary mb-2">
+            Position Reviews ({reviewsData.count})
+          </h2>
+          <div className="flex flex-col gap-2">
+            {reviewsData.reviews.map((r, i) => (
+              <ReviewCard key={r.id} review={r} expanded={i === 0} />
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

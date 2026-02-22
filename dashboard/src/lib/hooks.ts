@@ -10,6 +10,8 @@ import type {
   Position,
   WorkflowsResponse,
   ResearchMemoryStats,
+  PositionResearch,
+  TickerReview,
 } from "./types";
 
 const REFRESH_MS = 30_000;
@@ -63,6 +65,22 @@ export function useTickerTheses(ticker: string) {
   );
 }
 
+export function useReviews(ticker?: string) {
+  const url = ticker ? `/api/reviews?ticker=${ticker}` : "/api/reviews";
+  return useSWR<{ count: number; reviews: TickerReview[] }>(url, fetcher, {
+    ...defaults,
+    refreshInterval: 60_000,
+  });
+}
+
+export function useTickerReviews(ticker: string) {
+  return useSWR<{ ticker: string; count: number; reviews: TickerReview[] }>(
+    `/api/reviews/${ticker}`,
+    fetcher,
+    { ...defaults, refreshInterval: 60_000 }
+  );
+}
+
 export function useRecommendations(status = "all") {
   return useSWR<{ count: number; recommendations: Recommendation[] }>(
     `/api/recommendations?status=${status}`,
@@ -91,6 +109,14 @@ export function useWorkflows() {
     ...defaults,
     refreshInterval: 60_000,
   });
+}
+
+export function usePositionResearch(positionId: number | null) {
+  return useSWR<PositionResearch>(
+    positionId ? `/api/positions/${positionId}/research` : null,
+    fetcher,
+    { ...defaults, refreshInterval: 60_000 }
+  );
 }
 
 export function useResearchMemory() {

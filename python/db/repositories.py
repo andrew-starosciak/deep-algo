@@ -774,6 +774,127 @@ class Database:
         )
         return [dict(r) for r in rows]
 
+    async def get_position_research_chain(self, position_id: int) -> dict | None:
+        """Return the full research chain for a position: position → rec → thesis → research + reviews."""
+        pos = await self.get_position_by_id(position_id)
+        if not pos:
+            return None
+
+        rec = None
+        thesis = None
+        research_summary = None
+
+        if pos.get("recommendation_id"):
+            row = await self.pool.fetchrow(
+                "SELECT * FROM trade_recommendations WHERE id = $1",
+                pos["recommendation_id"],
+            )
+            if row:
+                rec = dict(row)
+                # Parse JSON fields on recommendation
+                for key in ("exit_targets", "risk_verification"):
+                    if isinstance(rec.get(key), str):
+                        try:
+                            rec[key] = json.loads(rec[key])
+                        except (json.JSONDecodeError, TypeError):
+                            pass
+
+            if rec and rec.get("thesis_id"):
+                row = await self.pool.fetchrow(
+                    "SELECT * FROM theses WHERE id = $1", rec["thesis_id"]
+                )
+                if row:
+                    thesis = dict(row)
+
+                # Research summary from the same run as the thesis
+                if thesis and thesis.get("run_id"):
+                    row = await self.pool.fetchrow(
+                        "SELECT * FROM research_summaries WHERE run_id = $1",
+                        thesis["run_id"],
+                    )
+                    if row:
+                        research_summary = dict(row)
+
+        reviews = await self.pool.fetch(
+            """
+            SELECT pr.*, rs.summary AS review_research
+            FROM position_reviews pr
+            LEFT JOIN research_summaries rs ON rs.run_id = pr.run_id
+            WHERE pr.position_id = $1
+            ORDER BY pr.created_at ASC
+            """,
+            position_id,
+        )
+
+        return {
+            "position": pos,
+            "recommendation": rec,
+            "thesis": thesis,
+            "research_summary": research_summary,
+            "reviews": [dict(r) for r in reviews],
+        }
+
+    async def get_add_events_for_positions(self, position_ids: list[int]) -> dict[int, list]:
+        """Batch-fetch executed add-on reviews for a set of positions."""
+        if not position_ids:
+            return {}
+        rows = await self.pool.fetch(
+            """
+            SELECT id, position_id, reasoning, created_at, executed_at
+            FROM position_reviews
+            WHERE position_id = ANY($1)
+              AND recommended_action = 'add'
+              AND executed_status = 'success'
+            ORDER BY created_at ASC
+            """,
+            position_ids,
+        )
+        result: dict[int, list] = {}
+        for r in rows:
+            pid = r["position_id"]
+            result.setdefault(pid, []).append(dict(r))
+        return result
+
+    async def get_reviews_by_ticker(
+        self, ticker: str | None = None, limit: int = 50
+    ) -> list[dict]:
+        """Fetch position reviews with position context (ticker, contract info, pnl).
+
+        Joins position_reviews → options_positions and optionally LEFT JOINs
+        research_summaries for review research context.  Only returns reviews
+        for currently-open positions.
+        """
+        conditions = ["p.status = 'open'"]
+        params: list = []
+        idx = 1
+
+        if ticker:
+            conditions.append(f"p.ticker = ${idx}")
+            params.append(ticker.upper())
+            idx += 1
+
+        where = "WHERE " + " AND ".join(conditions)
+        params.append(limit)
+
+        rows = await self.pool.fetch(
+            f"""
+            SELECT pr.id, pr.run_id, pr.position_id, pr.review_type,
+                   pr.thesis_still_valid, pr.recommended_action, pr.reasoning,
+                   pr.executed_status, pr.executed_at, pr.created_at,
+                   p.ticker, p."right", p.strike, p.expiry,
+                   p.unrealized_pnl, p.quantity, p.status AS position_status,
+                   rs.summary AS review_research
+            FROM position_reviews pr
+            JOIN options_positions p ON p.id = pr.position_id
+            LEFT JOIN research_summaries rs ON rs.run_id = pr.run_id
+            {where}
+            ORDER BY pr.created_at DESC
+            LIMIT ${idx}
+            """,
+            *params,
+        )
+        return [dict(r) for r in rows]
+
     async def get_research_memory_stats(self) -> dict:
         """Get aggregate stats about the research memory / feedback loop."""
         row = await self.pool.fetchrow(

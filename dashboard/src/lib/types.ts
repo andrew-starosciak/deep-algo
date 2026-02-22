@@ -16,6 +16,8 @@ export interface Position {
   opened_at: string;
   closed_at: string | null;
   close_reason: string | null;
+  original_quantity?: number;
+  add_events?: AddEvent[];
 }
 
 export interface PortfolioOverview {
@@ -131,6 +133,46 @@ export interface WorkflowsResponse {
   runs: WorkflowRunWithSteps[];
   stats: WorkflowStats;
   last_equity_tick: string | null;
+}
+
+export interface PositionReview {
+  id: number;
+  position_id: number;
+  run_id: number;
+  review_type: string;
+  thesis_still_valid: boolean;
+  recommended_action: string;
+  reasoning: string;
+  executed_status: string | null;
+  executed_at: string | null;
+  created_at: string;
+  review_research: Record<string, unknown> | null;
+}
+
+export interface TickerReview extends PositionReview {
+  ticker: string;
+  right: "call" | "put";
+  strike: string;
+  expiry: string;
+  unrealized_pnl: string;
+  quantity: number;
+  position_status: string;
+}
+
+export interface PositionResearch {
+  position: Position;
+  recommendation: Recommendation | null;
+  thesis: Thesis | null;
+  research_summary: Record<string, unknown> | null;
+  reviews: PositionReview[];
+}
+
+export interface AddEvent {
+  id: number;
+  position_id: number;
+  created_at: string;
+  reasoning: string;
+  executed_at: string | null;
 }
 
 export interface ResearchMemoryStats {
