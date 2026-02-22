@@ -16,17 +16,21 @@ class ThesisScore(BaseModel):
     volatility_pricing: int = Field(ge=1, le=10, description="1-10: Is vol cheap (low IV rank)?")
     technical_alignment: int = Field(ge=1, le=10, description="1-10: Does chart support thesis?")
     catalyst_clarity: int = Field(ge=1, le=10, description="1-10: How specific is the catalyst?")
+    options_positioning: int = Field(default=5, ge=1, le=10, description="1-10: Does options market positioning confirm thesis direction?")
+    timing_edge: int = Field(default=5, ge=1, le=10, description="1-10: Is NOW the right entry point?")
     risk_reward_ratio: float = Field(ge=0.0, description="Expected gain / max loss")
     overall: float = Field(default=0.0, description="Weighted composite score")
 
     @model_validator(mode="after")
     def compute_overall(self):
-        """Weighted: info_edge 30%, vol 20%, tech 20%, catalyst 30%."""
+        """Weighted: info 20%, vol 15%, tech 15%, catalyst 20%, options 15%, timing 15%."""
         self.overall = round(
-            self.information_edge * 0.30
-            + self.volatility_pricing * 0.20
-            + self.technical_alignment * 0.20
-            + self.catalyst_clarity * 0.30,
+            self.information_edge * 0.20
+            + self.volatility_pricing * 0.15
+            + self.technical_alignment * 0.15
+            + self.catalyst_clarity * 0.20
+            + self.options_positioning * 0.15
+            + self.timing_edge * 0.15,
             2,
         )
         return self

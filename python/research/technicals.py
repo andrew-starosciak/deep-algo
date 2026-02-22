@@ -58,6 +58,53 @@ async def analyze(ticker: str) -> str:
         lines.append(f"20-day support: ${support:.2f}")
         lines.append(f"20-day resistance: ${resistance:.2f}")
 
+        # Distance from MAs (%)
+        dist_ma20 = ((current - ma_20) / ma_20) * 100
+        dist_ma50 = ((current - ma_50) / ma_50) * 100
+        lines.append(f"\nMA Distance:")
+        lines.append(f"  From 20d MA: {dist_ma20:+.2f}%")
+        lines.append(f"  From 50d MA: {dist_ma50:+.2f}%")
+        if ma_200 is not None:
+            dist_ma200 = ((current - ma_200) / ma_200) * 100
+            lines.append(f"  From 200d MA: {dist_ma200:+.2f}%")
+
+        # Recent returns
+        ret_5d = ((current / close.iloc[-5]) - 1) * 100 if len(close) >= 5 else 0
+        ret_20d = ((current / close.iloc[-20]) - 1) * 100 if len(close) >= 20 else 0
+        lines.append(f"\nRecent Returns:")
+        lines.append(f"  5-day: {ret_5d:+.2f}%")
+        lines.append(f"  20-day: {ret_20d:+.2f}%")
+
+        # Volume analysis
+        volume = hist["Volume"]
+        current_vol = volume.iloc[-1]
+        avg_vol_20d = volume.rolling(20).mean().iloc[-1]
+        vol_ratio = current_vol / avg_vol_20d if avg_vol_20d > 0 else 1.0
+        lines.append(f"\nVolume:")
+        lines.append(f"  Today: {current_vol:,.0f}")
+        lines.append(f"  20d avg: {avg_vol_20d:,.0f}")
+        lines.append(f"  Ratio: {vol_ratio:.2f}x ({'above' if vol_ratio > 1.0 else 'below'} average)")
+
+        # Sector relative performance
+        from research.sectors import TICKER_SECTORS
+
+        sector_etf = TICKER_SECTORS.get(ticker.upper())
+        if sector_etf:
+            try:
+                import yfinance as yf
+
+                sector = yf.Ticker(sector_etf)
+                sector_hist = sector.history(period="1mo")
+                if len(sector_hist) >= 5:
+                    sector_close = sector_hist["Close"]
+                    sector_ret_5d = ((sector_close.iloc[-1] / sector_close.iloc[-5]) - 1) * 100
+                    relative_5d = ret_5d - sector_ret_5d
+                    lines.append(f"\nRelative Performance (vs {sector_etf}):")
+                    lines.append(f"  {ticker} 5d: {ret_5d:+.2f}% vs {sector_etf} 5d: {sector_ret_5d:+.2f}%")
+                    lines.append(f"  Relative: {relative_5d:+.2f}% ({'outperforming' if relative_5d > 0 else 'underperforming'})")
+            except Exception:
+                pass  # non-critical
+
         # IV Rank calculation
         iv_rank_result = await iv_rank(ticker)
         if iv_rank_result:

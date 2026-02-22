@@ -32,8 +32,9 @@ class ResearchPipeline:
             flow.unusual_activity(ticker),
             earnings.next_event(ticker),
             fred.macro_snapshot(),
+            sectors.ticker_vs_sector(ticker),
         ]
-        labels = ["NEWS", "TECHNICALS", "OPTIONS FLOW", "EARNINGS", "MACRO"]
+        labels = ["NEWS", "TECHNICALS", "OPTIONS FLOW", "EARNINGS", "MACRO", "SECTOR CONTEXT"]
 
         # Add pre-market pricing for morning scans
         if mode == "premarket":

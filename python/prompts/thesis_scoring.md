@@ -17,10 +17,12 @@ You are evaluating a trade thesis for options trading. Score it rigorously.
 Before scoring, explicitly consider both sides:
 
 **Bull Case**: What is the strongest argument FOR this trade? What information
-advantage exists? What catalyst could drive outsized returns?
+advantage exists? What catalyst could drive outsized returns? Does options
+positioning (P/C ratios, OI concentration, IV skew) confirm the bull case?
 
 **Bear Case**: What is the strongest argument AGAINST? What could go wrong?
 What is the market already pricing in? What risks are being underweighted?
+Is the options market positioned against us? Are we chasing an extended move?
 
 Only after considering both sides should you score each dimension.
 
@@ -53,6 +55,20 @@ Score each dimension 1-10:
 - 3-4: Vague sector thesis, no specific timeline
 - 1-2: No identifiable catalyst
 
+### Options Positioning
+- 9-10: Options market strongly confirms thesis direction (heavy directional OI build, favorable IV skew, unusual volume/OI > 50%)
+- 7-8: Positioning leans in thesis direction (P/C ratios and OI concentration supportive)
+- 5-6: Neutral or insufficient data — default to 5 if options data unavailable
+- 3-4: Positioning leans against thesis (e.g., bullish thesis but heavy put OI, bearish skew)
+- 1-2: Strong options signal contradicting thesis (extreme P/C ratios, massive opposing OI)
+
+### Timing Edge
+- 9-10: Perfect entry — price at support/MA, hasn't moved yet (5d return near 0%), RSI 40-60, volume accumulation, outperforming sector
+- 7-8: Good timing — near key level, not extended, catalyst approaching, acceptable RSI
+- 5-6: Neutral timing — no strong signal either way
+- 3-4: Suboptimal — already moved 5%+ in 5 days, extended from MAs, chasing momentum
+- 1-2: Chasing — moved 10%+ in 5 days, extended from all MAs, RSI extreme, news already priced in
+
 ### Risk/Reward Ratio
 - Calculate expected gain if thesis plays out vs max loss
 - Minimum acceptable: 2:1
@@ -71,7 +87,13 @@ The system selects contracts automatically using real IB market data (strikes, e
 
 ## Output
 
-Produce a complete Thesis with scores, evidence, risks, expected_move_pct, and catalyst_timeline_days.
+Produce a complete Thesis with all 6 scoring dimensions (information_edge, volatility_pricing,
+technical_alignment, catalyst_clarity, options_positioning, timing_edge), plus evidence, risks,
+expected_move_pct, and catalyst_timeline_days.
+
+The overall score is computed automatically:
+  overall = info_edge*0.20 + vol_pricing*0.15 + tech_alignment*0.15 + catalyst*0.20 + options_positioning*0.15 + timing_edge*0.15
+
 Set recommended_contract to null — the system handles contract selection.
 Be decisive — don't give every dimension a 5. Take a stance.
 

@@ -26,11 +26,15 @@ Flag specific concerns:
 - Is the catalyst timeline realistic?
 - Are the risks listed actually the biggest risks, or are important ones missing?
 - Does the expected move seem reasonable for this type of catalyst?
+- Does the options market support or contradict the thesis? (Check P/C ratios, OI concentration, IV skew)
+- Is the entry timing good, or are we chasing an already-extended move? (Check 5d returns, MA distance, volume)
 
 ### 3. Adjust Scores
 
-Based on your critique, output the **complete Thesis** with adjusted scores:
+Based on your critique, output the **complete Thesis** with adjusted scores across all 6 dimensions
+(information_edge, volatility_pricing, technical_alignment, catalyst_clarity, options_positioning, timing_edge):
 - If a dimension was over-scored, lower it with justification
+- Pay special attention to options_positioning and timing_edge — these are often over-scored by the analyst
 - If risks were missing, add them to the `risks` list
 - Append "[Critic] <your key insight>" to the end of `thesis_text`
 - Recalculate overall score — if it drops below 6.0, the trade will be aborted

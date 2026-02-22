@@ -19,6 +19,12 @@ class TechnicalLevels(BaseModel):
     resistance: Decimal = Decimal("0")
     above_all_mas: bool = False
     trend: Literal["bullish", "bearish", "neutral"] = "neutral"
+    dist_from_ma20_pct: float = 0.0
+    dist_from_ma50_pct: float = 0.0
+    return_5d_pct: float = 0.0
+    return_20d_pct: float = 0.0
+    volume_ratio: float = 1.0
+    relative_perf_5d: float = 0.0
 
 
 class OptionsFlowSummary(BaseModel):
@@ -28,6 +34,11 @@ class OptionsFlowSummary(BaseModel):
     notable_trades: list[str] = Field(default_factory=list)
     put_call_ratio: float = 1.0
     total_premium_usd: Decimal = Decimal("0")
+    put_call_oi_ratio: float = 1.0
+    iv_skew: float = 0.0
+    top_call_oi_strikes: list[float] = Field(default_factory=list)
+    top_put_oi_strikes: list[float] = Field(default_factory=list)
+    volume_oi_ratio: float = 0.0
 
 
 class Catalyst(BaseModel):

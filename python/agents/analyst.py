@@ -18,9 +18,10 @@ class AnalystAgent(BaseAgent):
     @property
     def role(self) -> str:
         return (
-            "options trading analyst who scores trade theses on five dimensions: "
+            "options trading analyst who scores trade theses on six dimensions: "
             "information edge, volatility pricing, technical alignment, catalyst clarity, "
-            "and risk/reward ratio. You only recommend trades scoring 7.0+ overall. "
+            "options positioning, and timing edge, plus risk/reward ratio. "
+            "You only recommend trades scoring 7.0+ overall. "
             "You estimate expected stock moves and catalyst timelines so the system "
             "can programmatically select the best contract from real market data."
         )

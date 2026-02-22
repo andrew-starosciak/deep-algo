@@ -39,6 +39,12 @@ TICKER_SECTORS = {
     "UNH": "XLV",
     "XOM": "XLE",
     "CVX": "XLE",
+    "AMD": "XLK",
+    "AVGO": "XLK",
+    "QCOM": "XLK",
+    "MU": "XLK",
+    "INTC": "XLK",
+    "TSM": "XLK",
 }
 
 
@@ -227,3 +233,61 @@ def is_sector_rotating_in(ticker: str, results: dict) -> bool:
 
     top_3 = [etf for etf, _ in sectors[:3]]
     return sector_etf in top_3
+
+
+async def ticker_vs_sector(ticker: str) -> str:
+    """Compare ticker's 5-day return to its sector ETF.
+
+    Lightweight single-call function for core pipeline (not full rotation).
+    """
+    sector_etf = TICKER_SECTORS.get(ticker.upper())
+    if not sector_etf:
+        return f"Sector context: {ticker} not in sector mapping"
+
+    try:
+        import asyncio
+
+        import yfinance as yf
+
+        def _fetch():
+            import yfinance as yf
+
+            data = yf.download(
+                [ticker, sector_etf], period="1mo", interval="1d", progress=False
+            )
+            if data.empty:
+                return None
+
+            close = data["Close"]
+
+            # 5-day returns
+            ticker_ret = ((close[ticker].iloc[-1] / close[ticker].iloc[-5]) - 1) * 100
+            sector_ret = (
+                (close[sector_etf].iloc[-1] / close[sector_etf].iloc[-5]) - 1
+            ) * 100
+            relative = ticker_ret - sector_ret
+
+            return {
+                "ticker_ret": ticker_ret,
+                "sector_ret": sector_ret,
+                "relative": relative,
+            }
+
+        result = await asyncio.get_event_loop().run_in_executor(None, _fetch)
+
+        if not result:
+            return f"Sector context: insufficient data for {ticker}"
+
+        sector_name = SECTOR_ETFS.get(sector_etf, sector_etf)
+        direction = "outperforming" if result["relative"] > 0 else "underperforming"
+
+        return (
+            f"Sector context ({ticker} vs {sector_etf} — {sector_name}):\n"
+            f"  {ticker} 5d return: {result['ticker_ret']:+.2f}%\n"
+            f"  {sector_etf} 5d return: {result['sector_ret']:+.2f}%\n"
+            f"  Relative: {result['relative']:+.2f}% ({direction} sector)"
+        )
+
+    except Exception as e:
+        logger.warning("ticker_vs_sector failed for %s: %s", ticker, e)
+        return f"Sector context: error — {e}"
