@@ -106,6 +106,7 @@ class WorkflowScheduler:
         """Register all scheduled jobs."""
         self._cron_jobs = [
             _CronJob("premarket_research", self._premarket_research, 8, 0, MON_FRI),
+            _CronJob("midday_position_review", self._midday_position_review, 12, 30, MON_FRI),
             _CronJob("weekly_deep_dive", self._weekly_deep_dive, 10, 0, SAT),
         ]
         for job in self._cron_jobs:
@@ -270,6 +271,28 @@ class WorkflowScheduler:
 
         for ticker in tickers:
             await self._run_thesis_for_ticker(ticker)
+
+    async def _midday_position_review(self) -> None:
+        """12:30 PM ET — LLM-driven review of all open positions."""
+        logger.info("Midday position review starting")
+        try:
+            all_open = await self.db.get_open_positions()
+        except Exception:
+            logger.exception("Failed to fetch open positions for midday review")
+            return
+
+        # Group by ticker
+        by_ticker: dict[str, list[dict]] = {}
+        for pos in all_open:
+            ticker = pos.get("ticker", "")
+            by_ticker.setdefault(ticker, []).append(pos)
+
+        if not by_ticker:
+            logger.info("Midday review: no open positions")
+            return
+
+        for ticker, positions in by_ticker.items():
+            await self._run_position_review(ticker, positions)
 
     async def _weekly_deep_dive(self) -> None:
         """Saturday deep dive — research all watchlist tickers."""
