@@ -107,6 +107,7 @@ class WorkflowScheduler:
         self._cron_jobs = [
             _CronJob("premarket_research", self._premarket_research, 8, 0, MON_FRI),
             _CronJob("midday_position_review", self._midday_position_review, 12, 30, MON_FRI),
+            _CronJob("postmarket_position_review", self._postmarket_position_review, 16, 30, MON_FRI),
             _CronJob("weekly_deep_dive", self._weekly_deep_dive, 10, 0, SAT),
         ]
         for job in self._cron_jobs:
@@ -289,6 +290,27 @@ class WorkflowScheduler:
 
         if not by_ticker:
             logger.info("Midday review: no open positions")
+            return
+
+        for ticker, positions in by_ticker.items():
+            await self._run_position_review(ticker, positions)
+
+    async def _postmarket_position_review(self) -> None:
+        """4:30 PM ET — end-of-day review of all open positions."""
+        logger.info("Post-market position review starting")
+        try:
+            all_open = await self.db.get_open_positions()
+        except Exception:
+            logger.exception("Failed to fetch open positions for post-market review")
+            return
+
+        by_ticker: dict[str, list[dict]] = {}
+        for pos in all_open:
+            ticker = pos.get("ticker", "")
+            by_ticker.setdefault(ticker, []).append(pos)
+
+        if not by_ticker:
+            logger.info("Post-market review: no open positions")
             return
 
         for ticker, positions in by_ticker.items():
