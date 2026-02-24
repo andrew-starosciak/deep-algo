@@ -46,6 +46,10 @@ pub struct DirectionalSettleArgs {
     #[arg(long)]
     pub no_redeem: bool,
 
+    /// Fee rate on winning trades (0.10 = 10% for Polymarket 15m crypto).
+    #[arg(long, default_value = "0.10")]
+    pub fee_rate: f64,
+
     /// Show verbose output.
     #[arg(short, long)]
     pub verbose: bool,
@@ -130,7 +134,7 @@ pub async fn run(args: DirectionalSettleArgs) -> Result<()> {
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 
-    let fee_rate = dec!(0.02);
+    let fee_rate = Decimal::from_f64_retain(args.fee_rate).unwrap_or(dec!(0.10));
     let mut settled = 0u32;
     let mut wins = 0u32;
     let mut losses = 0u32;
@@ -159,7 +163,7 @@ pub async fn run(args: DirectionalSettleArgs) -> Result<()> {
         // ── Path 1: CLOB fast-settle ──
         if let Some(won) = try_clob_settle(&trade.token_id, &http_client).await {
             let pnl = calculate_pnl(won, trade.entry_price, trade.shares, trade.cost, fee_rate);
-            persist_settlement(&pool, &trade.trade_id, won, pnl).await;
+            persist_settlement(&pool, &trade.trade_id, won, pnl, trade.session_id.as_deref()).await;
             print_settlement(&trade.trade_id, &trade.coin, &trade.direction, won, pnl, "CLOB");
             settled += 1;
             total_pnl += pnl;
@@ -175,7 +179,7 @@ pub async fn run(args: DirectionalSettleArgs) -> Result<()> {
                         let won = (trade.direction == "UP" && outcome == "UP")
                             || (trade.direction == "DOWN" && outcome == "DOWN");
                         let pnl = calculate_pnl(won, trade.entry_price, trade.shares, trade.cost, fee_rate);
-                        persist_settlement(&pool, &trade.trade_id, won, pnl).await;
+                        persist_settlement(&pool, &trade.trade_id, won, pnl, trade.session_id.as_deref()).await;
                         print_settlement(&trade.trade_id, &trade.coin, &trade.direction, won, pnl, "Gamma");
                         settled += 1;
                         total_pnl += pnl;
@@ -197,7 +201,7 @@ pub async fn run(args: DirectionalSettleArgs) -> Result<()> {
         if let Some(outcome) = chainlink_tracker.get_outcome(&trade.coin.to_uppercase(), window_start_secs) {
             let won = trade.direction == outcome;
             let pnl = calculate_pnl(won, trade.entry_price, trade.shares, trade.cost, fee_rate);
-            persist_settlement(&pool, &trade.trade_id, won, pnl).await;
+            persist_settlement(&pool, &trade.trade_id, won, pnl, trade.session_id.as_deref()).await;
             print_settlement(&trade.trade_id, &trade.coin, &trade.direction, won, pnl, "Chainlink");
             settled += 1;
             total_pnl += pnl;
@@ -337,13 +341,15 @@ fn calculate_pnl(won: bool, entry_price: Decimal, shares: Decimal, cost: Decimal
 }
 
 /// Persists settlement result to the database.
-async fn persist_settlement(pool: &PgPool, trade_id: &str, won: bool, pnl: Decimal) {
+async fn persist_settlement(pool: &PgPool, trade_id: &str, won: bool, pnl: Decimal, session_id: Option<&str>) {
     let result = sqlx::query(
-        "UPDATE directional_trades SET settled = TRUE, won = $1, pnl = $2, settled_at = NOW() WHERE trade_id = $3",
+        "UPDATE directional_trades SET settled = TRUE, won = $1, pnl = $2, settled_at = NOW() \
+         WHERE trade_id = $3 AND ($4::text IS NULL OR session_id = $4)",
     )
     .bind(won)
     .bind(pnl)
     .bind(trade_id)
+    .bind(session_id)
     .execute(pool)
     .await;
 

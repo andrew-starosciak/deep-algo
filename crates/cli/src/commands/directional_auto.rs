@@ -244,7 +244,7 @@ pub async fn run(args: DirectionalAutoArgs) -> Result<()> {
             .unwrap_or(dec!(200)),
         max_trades_per_window: args.max_trades_per_window,
         observe_mode: false,
-        fee_rate: dec!(0.02),
+        fee_rate: dec!(0.10),
         stats_interval_secs: args.stats_interval_secs,
         settlement_interval_secs: 30,
         buy_slippage: dec!(0.05),

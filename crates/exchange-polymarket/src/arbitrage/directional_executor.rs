@@ -129,7 +129,7 @@ impl Default for DirectionalExecutorConfig {
             max_position_per_window: dec!(200),
             max_trades_per_window: 1,
             observe_mode: false,
-            fee_rate: dec!(0.02),
+            fee_rate: dec!(0.10),
             stats_interval_secs: 5,
             settlement_interval_secs: 30,
             buy_slippage: dec!(0.05),
@@ -709,8 +709,32 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
             return;
         }
 
-        // Apply slippage: round UP to $0.01 tick grid, cap at max_entry_price
-        let aggressive_price = ((signal.entry_price + self.config.buy_slippage) * dec!(100)).ceil() / dec!(100);
+        // Query the actual order book to get best ask price.
+        // Gamma outcomePrices are stale mid/last-traded prices — using them
+        // directly causes FAK orders to land below the actual ask and never fill.
+        let book_ask = self
+            .executor
+            .get_book(&signal.entry_token_id)
+            .await
+            .and_then(|b| b.best_ask());
+
+        let base_price = if let Some(ask) = book_ask {
+            debug!(
+                coin = signal.coin,
+                gamma_price = %signal.entry_price,
+                book_ask = %ask,
+                "Using CLOB book best_ask instead of Gamma price"
+            );
+            ask
+        } else {
+            // Fallback to Gamma price + slippage if book query fails
+            signal.entry_price + self.config.buy_slippage
+        };
+
+        // Round UP to $0.01 tick grid, cap at max_entry_price.
+        // When using book ask, add a small buffer (1 cent) to handle latency drift.
+        let buffer = if book_ask.is_some() { dec!(0.01) } else { Decimal::ZERO };
+        let aggressive_price = ((base_price + buffer) * dec!(100)).ceil() / dec!(100);
         let aggressive_price = aggressive_price.min(self.config.max_entry_price);
 
         // Submit buy order at slippage-adjusted price.
@@ -1729,7 +1753,7 @@ mod tests {
         assert_eq!(config.max_position_per_window, dec!(200));
         assert_eq!(config.max_trades_per_window, 1);
         assert!(!config.observe_mode);
-        assert_eq!(config.fee_rate, dec!(0.02));
+        assert_eq!(config.fee_rate, dec!(0.10));
         assert_eq!(config.buy_slippage, dec!(0.05));
         assert_eq!(config.max_retries, 1);
         assert_eq!(config.max_entry_price, dec!(0.85));
