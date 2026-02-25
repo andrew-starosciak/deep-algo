@@ -147,14 +147,35 @@ async def iv_rank(ticker: str) -> str:
 
         # Calculate current IV from ATM options
         try:
-            # Get nearest expiration options chain
+            # Get options expirations
             expirations = stock.options
             if not expirations:
                 return "IV Rank: No options data available"
 
-            # Use nearest expiration (typically most liquid)
-            nearest_exp = expirations[0]
-            chain = stock.option_chain(nearest_exp)
+            # Select expiration closest to 30 DTE (minimum 7 DTE).
+            # Near-expiry options have collapsed IV due to theta decay,
+            # which produces artificially low IV rank readings.
+            from datetime import datetime as _dt
+
+            today = _dt.now()
+            target_exp = None
+            best_diff = 999
+            for exp in expirations:
+                dte = (_dt.strptime(exp, "%Y-%m-%d") - today).days
+                if dte >= 7 and abs(dte - 30) < best_diff:
+                    best_diff = abs(dte - 30)
+                    target_exp = exp
+            if target_exp is None:
+                # Fallback: use first expiration with DTE >= 2
+                for exp in expirations:
+                    dte = (_dt.strptime(exp, "%Y-%m-%d") - today).days
+                    if dte >= 2:
+                        target_exp = exp
+                        break
+            if target_exp is None:
+                target_exp = expirations[0]
+
+            chain = stock.option_chain(target_exp)
 
             # Find ATM option (closest strike to current price)
             current_price = hist["Close"].iloc[-1]
@@ -208,9 +229,13 @@ async def iv_rank(ticker: str) -> str:
         else:
             interpretation = "normal range"
 
+        from datetime import datetime as _dt2
+
+        dte = (_dt2.strptime(target_exp, "%Y-%m-%d") - _dt2.now()).days
         return (
             f"IV Rank: {iv_rank_pct:.1f}% ({interpretation})\n"
-            f"Current IV: {current_iv:.2%}, 52w HV range: {hv_52w_low:.2%} - {hv_52w_high:.2%}"
+            f"Current IV: {current_iv:.2%} ({target_exp}, {dte} DTE), "
+            f"52w HV range: {hv_52w_low:.2%} - {hv_52w_high:.2%}"
         )
 
     except ImportError:
