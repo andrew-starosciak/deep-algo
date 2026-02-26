@@ -1,8 +1,8 @@
 //! CLOB first-move timing runner for 15-minute binary options.
 //!
-//! Observes CLOB prices via Gamma API polling and generates directional signals
-//! when price displacement from midpoint exceeds a threshold within an observation
-//! window (default: 2.5-5 min into each 15-min window).
+//! Observes CLOB prices via WebSocket book feed (with Gamma API fallback) and
+//! generates directional signals when price displacement from midpoint exceeds a
+//! threshold within an observation window (default: 2.5-5 min into each 15-min window).
 //!
 //! # Strategy
 //!
@@ -13,7 +13,7 @@
 //! # Architecture
 //!
 //! ```text
-//! GammaClient (5s poll)
+//! WebSocket book feed (real-time mid-price) → Gamma API fallback (5s poll)
 //!        |
 //! ClobTimingRunner (observe 2.5min, check displacement)
 //!        |  DirectionalSignal via mpsc
@@ -168,8 +168,9 @@ pub struct ClobTimingRunnerStats {
 
 /// CLOB first-move timing runner.
 ///
-/// Polls Gamma API for 15-minute market prices, detects displacement from
-/// midpoint within an observation window, and emits `DirectionalSignal`s.
+/// Reads live WebSocket book prices (with Gamma API fallback) for 15-minute
+/// markets, detects displacement from midpoint within an observation window,
+/// and emits `DirectionalSignal`s.
 pub struct ClobTimingRunner {
     config: ClobTimingConfig,
     gamma_client: GammaClient,
@@ -474,34 +475,73 @@ impl ClobTimingRunner {
         }
     }
 
-    /// Polls Gamma for current prices and checks for displacement signals.
+    /// Polls for current prices and checks for displacement signals.
+    ///
+    /// Price source priority: WebSocket book (real-time) → Gamma API (cached fallback).
+    /// The WebSocket gives live best_bid/best_ask that update on every order book change,
+    /// whereas Gamma's `outcomePrices` only reflects last-traded prices and can be stale
+    /// for the entire window on thin markets.
     async fn poll_and_check(
         &self,
         coin_states: &mut [CoinWindowState],
         now_ms: i64,
     ) -> Result<(), ClobTimingRunnerError> {
-        // Re-fetch markets to get fresh CLOB prices
-        let coins: Vec<Coin> = coin_states.iter().map(|s| s.coin).collect();
-        let markets = self
-            .gamma_client
-            .get_markets_for_coins_with_duration(&coins, self.config.market_duration)
-            .await;
+        // Try WebSocket book prices first (real-time mid-price from best_bid/best_ask).
+        let ws_prices: HashMap<String, (Decimal, Decimal)> = {
+            let ws_guard = self.book_source.read();
+            if let Some(ws) = ws_guard.as_ref() {
+                coin_states
+                    .iter()
+                    .filter_map(|state| {
+                        let up_book = ws.get_book(&state.up_token_id);
+                        let down_book = ws.get_book(&state.down_token_id);
+                        let up_mid = up_book.as_ref().and_then(|b| b.mid_price());
+                        let down_mid = down_book.as_ref().and_then(|b| b.mid_price());
+                        match (up_mid, down_mid) {
+                            (Some(u), Some(d)) => {
+                                Some((state.coin.slug_prefix().to_string(), (u, d)))
+                            }
+                            _ => None,
+                        }
+                    })
+                    .collect()
+            } else {
+                HashMap::new()
+            }
+        };
 
-        // Build a lookup from coin -> (up_price, down_price)
-        let mut price_map: HashMap<String, (Decimal, Decimal)> = HashMap::new();
-        for market in &markets {
-            if let Some(coin) = detect_coin_from_question(&market.question) {
-                if let (Some(up), Some(down)) = (market.up_price(), market.down_price()) {
-                    price_map.insert(coin.slug_prefix().to_string(), (up, down));
+        // Fetch Gamma as fallback for coins without WebSocket data.
+        let gamma_prices: HashMap<String, (Decimal, Decimal)> = if ws_prices.len()
+            < coin_states.len()
+        {
+            let coins: Vec<Coin> = coin_states.iter().map(|s| s.coin).collect();
+            let markets = self
+                .gamma_client
+                .get_markets_for_coins_with_duration(&coins, self.config.market_duration)
+                .await;
+            let mut map = HashMap::new();
+            for market in &markets {
+                if let Some(coin) = detect_coin_from_question(&market.question) {
+                    if let (Some(up), Some(down)) = (market.up_price(), market.down_price()) {
+                        map.insert(coin.slug_prefix().to_string(), (up, down));
+                    }
                 }
             }
-        }
+            map
+        } else {
+            HashMap::new()
+        };
 
         for state in coin_states.iter_mut() {
             let key = state.coin.slug_prefix().to_string();
-            let (up_price, down_price) = match price_map.get(&key) {
-                Some(p) => *p,
-                None => continue,
+
+            // Prefer WebSocket, fall back to Gamma
+            let (up_price, down_price, source) = if let Some(&(u, d)) = ws_prices.get(&key) {
+                (u, d, "ws")
+            } else if let Some(&(u, d)) = gamma_prices.get(&key) {
+                (u, d, "gamma")
+            } else {
+                continue;
             };
 
             // Update stats
@@ -540,6 +580,7 @@ impl ClobTimingRunner {
                     up_price = %up_price,
                     displacement = %displacement,
                     min = %self.config.min_displacement,
+                    source,
                     "Displacement below threshold"
                 );
                 continue;
@@ -608,6 +649,7 @@ impl ClobTimingRunner {
                 win_prob = format!("{:.3}", win_probability),
                 edge = format!("{:.4}", estimated_edge),
                 entry_price = %entry_price,
+                price_source = source,
                 "CLOB TIMING SIGNAL ({})", duration_label
             );
 
