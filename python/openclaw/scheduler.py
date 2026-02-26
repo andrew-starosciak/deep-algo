@@ -274,26 +274,29 @@ class WorkflowScheduler:
             await self._run_thesis_for_ticker(ticker)
 
     async def _midday_position_review(self) -> None:
-        """12:30 PM ET — LLM-driven review of all open positions."""
-        logger.info("Midday position review starting")
+        """12:30 PM ET — review open positions + scan watchlist for new opportunities."""
+        logger.info("Midday review starting")
+
+        # 1. Review all open positions
         try:
             all_open = await self.db.get_open_positions()
         except Exception:
             logger.exception("Failed to fetch open positions for midday review")
-            return
+            all_open = []
 
-        # Group by ticker
         by_ticker: dict[str, list[dict]] = {}
         for pos in all_open:
             ticker = pos.get("ticker", "")
             by_ticker.setdefault(ticker, []).append(pos)
 
-        if not by_ticker:
-            logger.info("Midday review: no open positions")
-            return
-
         for ticker, positions in by_ticker.items():
             await self._run_position_review(ticker, positions)
+
+        # 2. Run trade-thesis for watchlist tickers without open positions
+        tickers = await self._get_watchlist_tickers()
+        for ticker in tickers:
+            if ticker not in by_ticker:
+                await self._run_thesis_for_ticker(ticker)
 
     async def _postmarket_position_review(self) -> None:
         """4:30 PM ET — end-of-day review of all open positions."""
@@ -583,17 +586,20 @@ class WorkflowScheduler:
                         fresh_pos = await self.db.get_position_by_id(position_id)
                         if fresh_pos and fresh_pos.get("status") == "open":
                             pos_obj = _OP(**fresh_pos)
-                            exec_status = await self._position_manager.execute_review(
+                            exec_status, exec_qty, exec_pnl = await self._position_manager.execute_review(
                                 review_output.model_dump(), pos_obj
                             )
                         else:
-                            exec_status = "skipped"
+                            exec_status, exec_qty, exec_pnl = "skipped", 0, None
                     except Exception:
                         logger.exception(
                             "Failed to execute review action for %s #%s", ticker, position_id
                         )
-                        exec_status = "failed"
-                    await self.db.update_review_execution(review_id, exec_status)
+                        exec_status, exec_qty, exec_pnl = "failed", 0, None
+                    await self.db.update_review_execution(
+                        review_id, exec_status,
+                        exec_qty or None, exec_pnl or None,
+                    )
             else:
                 await self.db.update_review_execution(review_id, "skipped")
 
