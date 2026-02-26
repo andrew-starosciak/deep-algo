@@ -646,8 +646,23 @@ class DiscordBot:
             return
 
         ticker = args[0].upper()
-        await channel.send(f"Analyzing **{ticker}**... this may take ~2 minutes.")
-        asyncio.create_task(self._run_analyze(channel, ticker))
+
+        # Check for open positions — route to position-review if found
+        try:
+            open_positions = await self._db.get_open_positions_for_ticker(ticker)
+        except Exception:
+            logger.warning("Failed to check positions for %s", ticker)
+            open_positions = []
+
+        if open_positions:
+            n = len(open_positions)
+            await channel.send(
+                f"Found **{n}** open position(s) for **{ticker}** — running position review..."
+            )
+            asyncio.create_task(self._run_position_review_from_analyze(channel, ticker, open_positions))
+        else:
+            await channel.send(f"Analyzing **{ticker}**... this may take ~2 minutes.")
+            asyncio.create_task(self._run_analyze(channel, ticker))
 
     async def _run_analyze(self, channel, ticker: str) -> None:
         try:
@@ -760,6 +775,153 @@ class DiscordBot:
         except Exception as e:
             logger.exception("!analyze failed for %s", ticker)
             await channel.send(f"Analysis for **{ticker}** failed: {e}")
+
+    async def _run_position_review_from_analyze(
+        self, channel, ticker: str, positions: list[dict]
+    ) -> None:
+        """Run position-review workflow triggered by !analyze when open positions exist."""
+        try:
+            import datetime as _dt
+            import zoneinfo
+
+            from agents.reviewer import ReviewerAgent
+            from openclaw.workflows import get_workflow
+            from schemas.research import ResearchRequest
+            from schemas.review import PositionReview
+
+            ET = zoneinfo.ZoneInfo("America/New_York")
+            workflow = get_workflow("position-review")
+
+            for pos in positions:
+                position_id = pos.get("id")
+                if position_id is None:
+                    logger.error("Position missing 'id' field: %s", pos)
+                    continue
+
+                reviewer = ReviewerAgent(llm=self._engine.llm, db=self._db)
+                reviewer.set_review_context(pos)
+                original_reviewer = self._engine.agents.get("reviewer")
+                self._engine.agents["reviewer"] = reviewer
+
+                try:
+                    result = await self._engine.run(
+                        workflow, ResearchRequest(ticker=ticker, mode="manual")
+                    )
+                except Exception:
+                    logger.exception("Position-review failed for %s #%s", ticker, position_id)
+                    await channel.send(f"Review failed for **{ticker}** position #{position_id}.")
+                    continue
+                finally:
+                    if original_reviewer is not None:
+                        self._engine.agents["reviewer"] = original_reviewer
+                    else:
+                        self._engine.agents.pop("reviewer", None)
+
+                if result is None:
+                    await channel.send(f"Review aborted for **{ticker}** position #{position_id}.")
+                    continue
+
+                # Save research summary
+                try:
+                    research_output = result.step_outputs.get("research")
+                    if research_output is not None:
+                        await self._db.save_research_summary(
+                            run_id=result.run_id, ticker=ticker, mode="position_review",
+                            summary=research_output.model_dump(),
+                            opportunity_score=research_output.opportunity_score,
+                        )
+                except Exception:
+                    logger.warning("Failed to save research summary for %s review", ticker, exc_info=True)
+
+                review_output = result.step_outputs.get("review")
+                if not isinstance(review_output, PositionReview):
+                    await channel.send(f"No review output for **{ticker}** position #{position_id}.")
+                    continue
+
+                # Save review
+                review_id = None
+                try:
+                    review_id = await self._db.save_position_review(
+                        run_id=result.run_id,
+                        position_id=position_id,
+                        review_type="manual",
+                        review_data=review_output.model_dump(),
+                    )
+                except Exception:
+                    logger.exception("Failed to save review for %s #%s", ticker, position_id)
+
+                # Show review embed
+                action = review_output.recommended_action
+                urgent = action in ("close", "reduce")
+                color = (
+                    discord.Color.red() if urgent
+                    else discord.Color.green() if action == "hold"
+                    else discord.Color.gold()
+                )
+                embed = discord.Embed(
+                    title=f"{'URGENT ' if urgent else ''}Position Review: {ticker} #{position_id}",
+                    color=color,
+                )
+                embed.add_field(name="Action", value=action.upper(), inline=True)
+                embed.add_field(name="Thesis Valid", value=str(review_output.thesis_still_valid), inline=True)
+                pnl_pct = review_output.pnl_pct or 0.0
+                embed.add_field(name="P&L", value=f"{pnl_pct:+.1f}%", inline=True)
+                embed.add_field(name="Reasoning", value=review_output.reasoning[:1024], inline=False)
+                await channel.send(embed=embed)
+
+                # Auto-execute if not hold
+                if self._position_manager and action != "hold" and review_id:
+                    # Defer "add" to market hours
+                    now_et = _dt.datetime.now(ET)
+                    market_open = now_et.replace(hour=9, minute=30, second=0, microsecond=0)
+                    if action == "add" and now_et < market_open:
+                        logger.info("Deferring add for %s #%s until market open", ticker, position_id)
+                        await channel.send(
+                            f"Deferring **add** for **{ticker}** #{position_id} until market open."
+                        )
+                        try:
+                            await self._db.update_review_execution(review_id, "deferred")
+                        except Exception:
+                            logger.exception("Failed to update review execution for #%s", review_id)
+                    else:
+                        try:
+                            from ib.types import OptionsPosition as _OP
+
+                            fresh_pos = await self._db.get_position_by_id(position_id)
+                            if fresh_pos and fresh_pos.get("status") == "open":
+                                pos_obj = _OP(**fresh_pos)
+                                exec_status, exec_qty, exec_pnl = await self._position_manager.execute_review(
+                                    review_output.model_dump(), pos_obj
+                                )
+                                await channel.send(
+                                    f"Executed **{action}** for **{ticker}** #{position_id}: "
+                                    f"status={exec_status}, qty={exec_qty}"
+                                )
+                            else:
+                                exec_status, exec_qty, exec_pnl = "skipped", 0, None
+                                await channel.send(
+                                    f"Position #{position_id} no longer open — skipped execution."
+                                )
+                        except Exception:
+                            logger.exception("Failed to execute review for %s #%s", ticker, position_id)
+                            exec_status, exec_qty, exec_pnl = "failed", 0, None
+                            await channel.send(f"Execution failed for **{ticker}** #{position_id}.")
+
+                        try:
+                            await self._db.update_review_execution(
+                                review_id, exec_status, exec_qty, exec_pnl,
+                            )
+                        except Exception:
+                            logger.exception("Failed to update review execution for #%s", review_id)
+                elif review_id:
+                    try:
+                        await self._db.update_review_execution(review_id, "skipped")
+                    except Exception:
+                        logger.exception("Failed to update review execution for #%s", review_id)
+
+        except Exception as e:
+            logger.exception("Position review via !analyze failed for %s", ticker)
+            await channel.send(f"Position review for **{ticker}** failed: {e}")
 
     async def _save_recommendation_with_id(
         self, result, thesis, verification, ticker: str, thesis_id: int
