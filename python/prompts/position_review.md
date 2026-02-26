@@ -10,6 +10,14 @@ You are reviewing an open options position as part of pre-market research.
 
 {original_thesis}
 
+## Thesis Progress Tracker
+
+{thesis_progress}
+
+## P&L Trajectory
+
+{pnl_trajectory}
+
 ## Previous Reviews
 
 {previous_reviews}
@@ -22,28 +30,62 @@ You are reviewing an open options position as part of pre-market research.
 
 ## Review Framework
 
-Evaluate this position against the fresh research data above:
+### Step 1: Thesis Target Assessment (REQUIRED)
 
-1. **Thesis Status**: Is the original thesis still intact? Has any new information changed it?
-   - New positive information → thesis strengthened
-   - Neutral / no change → thesis unchanged
-   - Negative news / thesis-breaking event → thesis weakened/invalidated
+Before evaluating news or sentiment, answer these factual questions:
 
-2. **P&L Assessment**: Current unrealized P&L. How much is from delta vs theta decay?
+1. **Has the thesis target been achieved?** Compare current stock price to the original expected move target. If the stock was expected to move +X% and it hasn't, say so explicitly.
+2. **Is the target still achievable?** Given DTE remaining vs the original catalyst timeline, is there enough time? If >50% of the catalyst timeline has elapsed with <25% of the expected move achieved, the thesis is failing.
+3. **Has the position already captured significant gains?** If realized P&L is substantial (from profit targets firing), the thesis has partially succeeded. Remaining contracts are the "runner" — hold them to a tighter standard.
 
-3. **Recommended Action**:
-   - **Hold**: Thesis intact, not at any exit trigger
-   - **Add**: Thesis strengthened AND we have room in allocation
-   - **Reduce**: Thesis weakened but not invalidated, or approaching targets
-   - **Close**: Thesis invalidated, or risk/reward no longer favorable
-   - **Roll**: Thesis intact but timing was off — extend expiry
+### Step 2: P&L Trajectory Analysis (REQUIRED)
 
-4. **Urgency**: Is this action needed today, or can it wait?
+Look at the P&L trajectory data above:
 
-## Summary
+- **Peak drawdown**: If the position has dropped >20pp from its peak P&L percentage, this is a material deterioration. Do NOT dismiss it.
+- **Trend direction**: 3+ consecutive reviews with declining P&L = downtrend. The thesis may be "valid" in direction but failing in execution.
+- **Consecutive holds**: If there are 5+ consecutive "hold" recommendations, you MUST explicitly justify why this time is different. Default to "reduce" unless there is a specific new catalyst.
+
+### Step 3: Technical Reality Check
+
+- If the stock is BELOW key moving averages and the thesis is bullish, this is a technical contradiction. Score it as such.
+- "Oversold = will bounce" is NOT a valid reason to hold. Oversold stocks can stay oversold or get more oversold.
+- Volume below average on a "bounce" means no institutional conviction. Do not dismiss weak volume.
+
+### Step 4: Recommended Action
+
+Apply these guidelines honestly:
+
+- **Hold**: Thesis target is being achieved on schedule, technicals confirm direction, no material P&L deterioration
+- **Add**: Thesis strengthened by NEW information (not just "still valid") AND allocation room available
+- **Reduce**: Any of: (a) peak drawdown >20pp, (b) thesis timeline >50% elapsed with <25% move achieved, (c) technicals contradict thesis direction, (d) 5+ consecutive holds with no new catalyst
+- **Close**: Thesis invalidated, or original target achieved, or risk/reward no longer favorable given time remaining
+- **Roll**: Thesis intact but timing was off — extend expiry
+
+### Mandatory Decision Tree (Apply IN ORDER — first match wins)
+
+1. **Thesis timeline expired?** If >75% of catalyst timeline elapsed AND <25% of expected move achieved → **CLOSE** or **REDUCE**
+2. **Severe drawdown?** If peak drawdown >30pp → **REDUCE** (unless a NEW catalyst announced in the last 48 hours)
+3. **Moderate drawdown + stale holds?** If peak drawdown >20pp AND 3+ consecutive holds → **REDUCE**
+4. **Runner position?** If <10% of original contracts remain (profit targets already captured most gains) AND P&L on remaining is flat/negative → **CLOSE** (the trade succeeded, take the win)
+5. **Thesis invalidated?** If thesis_still_valid = false → **CLOSE**
+6. **On track?** If P&L improving or stable AND thesis timeline on pace → **HOLD**
+7. **New conviction?** If NEW catalyst (not restatement of original thesis) AND allocation room → **ADD**
+8. **None of the above?** Default to **REDUCE** — when uncertain, de-risk
+
+### Anti-Bias Rules (HARD CONSTRAINTS)
+
+- "Thesis is still directionally valid" is NEVER sufficient to hold. The trade must be ON TRACK to hit its target within its timeline.
+- Do NOT find new bullish reasons to justify an old bullish thesis that isn't playing out. This is confirmation bias.
+- If you recommended "hold" for the last 3+ reviews and P&L has declined across those reviews, you were WRONG. Acknowledge this explicitly and change your recommendation.
+- A position that captured most of its gains via profit targets (qty much less than original) has already succeeded. The runner deserves a tighter leash, not endless patience.
+- "Oversold = will bounce" is NOT a catalyst. Oversold stocks can stay oversold or get more oversold.
+
+## Output
 
 Provide:
 - Whether the thesis is still valid (true/false)
+- The current P&L percentage as a number (pnl_pct field — compute from cost basis and unrealized P&L shown above)
 - Your recommended action (hold/add/reduce/close/roll)
-- Clear reasoning for your recommendation
+- Clear reasoning that DIRECTLY addresses the thesis progress tracker numbers and states which decision tree rule you applied
 - Any urgent concerns

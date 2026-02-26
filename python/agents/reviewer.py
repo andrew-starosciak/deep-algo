@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime as _dt
+from decimal import Decimal as D
 from typing import Any
 
 from pydantic import BaseModel
@@ -41,20 +43,23 @@ class ReviewerAgent(BaseAgent):
                 "positions": "No position context available.",
                 "original_thesis": "N/A",
                 "previous_reviews": "None",
+                "thesis_progress": "No thesis data available.",
+                "pnl_trajectory": "No P&L history available.",
+                "review_patterns": "",
             }
 
         pos = self._position
         position_id = pos.get("id")
 
         # Format current position details
-        days_held = ""
+        days_held = 0
+        days_held_str = ""
         if pos.get("opened_at"):
-            import datetime as _dt
-
             opened = pos["opened_at"]
             if hasattr(opened, "date"):
                 delta = _dt.datetime.now(_dt.timezone.utc) - opened
-                days_held = f", held {delta.days} days"
+                days_held = delta.days
+                days_held_str = f", held {days_held} days"
 
         # Compute P&L percentage for the LLM
         cost_basis = pos.get("cost_basis")
@@ -62,7 +67,6 @@ class ReviewerAgent(BaseAgent):
         pnl_pct_str = "N/A"
         if cost_basis and unrealized:
             try:
-                from decimal import Decimal as D
                 cb = D(str(cost_basis))
                 ur = D(str(unrealized))
                 if cb:
@@ -70,27 +74,62 @@ class ReviewerAgent(BaseAgent):
             except Exception:
                 pass
 
+        qty = pos.get("quantity", "?")
+        orig_qty = pos.get("original_quantity")
+        qty_display = str(qty)
+        if orig_qty and orig_qty != qty:
+            qty_display = f"{qty} (originally {orig_qty}, profit targets sold {orig_qty - qty})"
+
         position_text = (
             f"Position ID: {position_id} | Ticker: {pos.get('ticker')}\n"
             f"**{pos.get('ticker')}** {pos.get('right', '?')} "
             f"${pos.get('strike', '?')} exp {pos.get('expiry', '?')}\n"
-            f"  Qty: {pos.get('quantity', '?')} | "
+            f"  Qty: {qty_display} | "
             f"Cost basis: ${pos.get('cost_basis', '?')} | "
-            f"Current: ${pos.get('current_price', '?')} | "
+            f"Current price: ${pos.get('current_price', '?')} | "
             f"Unrealized P&L: ${pos.get('unrealized_pnl', '?')} ({pnl_pct_str})"
-            f"{days_held}"
+            f"{days_held_str}"
         )
+        if pos.get("realized_pnl"):
+            try:
+                rp = float(pos["realized_pnl"])
+                if rp != 0:
+                    position_text += f"\n  Realized P&L (from partial closes): ${rp:+,.2f}"
+            except (ValueError, TypeError):
+                pass
 
         # Fetch original thesis
         original_thesis = "No linked thesis found."
+        thesis_row = None
         if position_id:
             thesis_row = await self.db.get_thesis_for_position(position_id)
             if thesis_row:
-                original_thesis = (
-                    f"**Direction:** {thesis_row.get('direction', '?')}\n"
-                    f"**Score:** {thesis_row.get('overall_score', '?')}/10\n"
-                    f"**Thesis:** {thesis_row.get('thesis_text', 'N/A')}"
-                )
+                parts = [
+                    f"**Direction:** {thesis_row.get('direction', '?')}",
+                    f"**Score:** {thesis_row.get('overall_score', '?')}/10",
+                    f"**Thesis:** {thesis_row.get('thesis_text', 'N/A')}",
+                ]
+                if thesis_row.get("analyst_reasoning"):
+                    parts.append(
+                        f"**Analyst reasoning:** {thesis_row['analyst_reasoning']}"
+                    )
+                if thesis_row.get("critic_reasoning"):
+                    parts.append(
+                        f"**Critic reasoning:** {thesis_row['critic_reasoning']}"
+                    )
+                original_thesis = "\n".join(parts)
+
+        # Build thesis progress tracker
+        thesis_progress = self._build_thesis_progress(
+            thesis_row, pos, days_held
+        )
+
+        # Fetch P&L trajectory from review history
+        pnl_trajectory = "No P&L history available."
+        pnl_stats = None
+        if position_id:
+            pnl_stats = await self.db.get_review_pnl_stats(position_id) or {}
+            pnl_trajectory = self._build_pnl_trajectory(pnl_stats)
 
         # Fetch previous reviews for trend tracking
         previous_reviews = "No previous reviews."
@@ -103,6 +142,7 @@ class ReviewerAgent(BaseAgent):
                         f"- [{r.get('created_at', '?')}] "
                         f"Action: **{r.get('recommended_action', '?')}** | "
                         f"Thesis valid: {r.get('thesis_still_valid', '?')} | "
+                        f"P&L: {r.get('pnl_pct', 'N/A')}% | "
                         f"{r.get('reasoning', '')[:200]}"
                     )
                 previous_reviews = "\n".join(lines)
@@ -111,6 +151,8 @@ class ReviewerAgent(BaseAgent):
             "positions": position_text,
             "original_thesis": original_thesis,
             "previous_reviews": previous_reviews,
+            "thesis_progress": thesis_progress,
+            "pnl_trajectory": pnl_trajectory,
             "review_patterns": "",
         }
 
@@ -125,3 +167,112 @@ class ReviewerAgent(BaseAgent):
                 pass
 
         return ctx
+
+    @staticmethod
+    def _build_thesis_progress(
+        thesis_row: dict | None,
+        pos: dict,
+        days_held: int,
+    ) -> str:
+        """Build a quantitative thesis progress section."""
+        if not thesis_row:
+            return "No linked thesis — cannot track progress."
+
+        lines = []
+
+        # Expected move
+        expected_move = thesis_row.get("expected_move_pct")
+        catalyst_days = thesis_row.get("catalyst_timeline_days")
+        direction = thesis_row.get("direction", "bullish")
+
+        if expected_move and catalyst_days and catalyst_days > 0:
+            lines.append(f"- **Original expected move:** {expected_move:+.1f}% over {catalyst_days} days")
+            lines.append(f"- **Days elapsed:** {days_held} of {catalyst_days} ({days_held / catalyst_days * 100:.0f}% of timeline)")
+
+            # Timeline assessment
+            pct_elapsed = days_held / catalyst_days
+            if pct_elapsed > 0.5:
+                lines.append(f"- **WARNING:** >50% of catalyst timeline elapsed ({days_held}/{catalyst_days} days)")
+            if pct_elapsed > 0.75:
+                lines.append(f"- **CRITICAL:** >75% of catalyst timeline elapsed — thesis timing is failing")
+        else:
+            lines.append("- Expected move / timeline data not available in thesis")
+
+        # Quantity analysis
+        qty = pos.get("quantity", 0)
+        orig_qty = pos.get("original_quantity")
+        if orig_qty and qty < orig_qty:
+            pct_sold = (orig_qty - qty) / orig_qty * 100
+            lines.append(
+                f"- **Position scaled out:** {orig_qty - qty} of {orig_qty} contracts "
+                f"sold ({pct_sold:.0f}%) via profit targets. "
+                f"Remaining {qty} contract(s) are the 'runner'."
+            )
+            if qty <= orig_qty * 0.1:
+                lines.append(
+                    "- **NOTE:** <10% of original position remains. "
+                    "The trade has already succeeded. Apply tight management to the runner."
+                )
+
+        # Scores from original thesis
+        scores = thesis_row.get("scores")
+        if scores and isinstance(scores, dict):
+            tech_score = scores.get("technical_alignment")
+            timing_score = scores.get("timing_edge")
+            if tech_score:
+                lines.append(f"- **Original technical alignment score:** {tech_score}/10")
+            if timing_score:
+                lines.append(f"- **Original timing edge score:** {timing_score}/10")
+
+        return "\n".join(lines) if lines else "No thesis metrics available."
+
+    @staticmethod
+    def _build_pnl_trajectory(pnl_stats: dict | None) -> str:
+        """Build P&L trajectory section from review stats."""
+        if not pnl_stats or pnl_stats.get("total_reviews", 0) == 0:
+            return "No P&L history from reviews yet (first review)."
+
+        lines = []
+
+        peak = pnl_stats.get("peak_pnl_pct")
+        current = pnl_stats.get("current_pnl_pct")
+        drawdown = pnl_stats.get("drawdown_from_peak")
+        consec = pnl_stats.get("consecutive_holds", 0)
+        total = pnl_stats.get("total_reviews", 0)
+        trend = pnl_stats.get("pnl_trend", [])
+
+        if peak is not None:
+            lines.append(f"- **Peak P&L:** {peak:+.1f}%")
+        if current is not None:
+            lines.append(f"- **Latest reviewed P&L:** {current:+.1f}%")
+        if drawdown is not None and drawdown > 0:
+            lines.append(f"- **Drawdown from peak:** -{drawdown:.1f}pp")
+            if drawdown > 30:
+                lines.append("- **ALERT:** Drawdown exceeds 30pp from peak — strong case for REDUCE or CLOSE")
+            elif drawdown > 20:
+                lines.append("- **WARNING:** Drawdown exceeds 20pp from peak — consider REDUCE")
+
+        lines.append(f"- **Consecutive 'hold' recommendations:** {consec} of {total} total reviews")
+        if consec >= 5:
+            lines.append(
+                f"- **ALERT:** {consec} consecutive holds. You MUST justify why 'hold' is still correct, "
+                "or default to 'reduce'."
+            )
+        elif consec >= 3:
+            lines.append("- **NOTE:** 3+ consecutive holds — apply extra scrutiny before recommending hold again.")
+
+        if trend:
+            trend_str = " → ".join(f"{t['pnl_pct']:+.1f}% ({t['date']})" for t in trend)
+            lines.append(f"- **Recent P&L trend:** {trend_str}")
+
+            # Detect declining trend
+            pnl_values = [t["pnl_pct"] for t in trend]
+            if len(pnl_values) >= 3:
+                declining = all(
+                    pnl_values[i] > pnl_values[i + 1]
+                    for i in range(len(pnl_values) - 1)
+                )
+                if declining:
+                    lines.append("- **WARNING:** P&L has declined across every recent review — downtrend in progress")
+
+        return "\n".join(lines) if lines else "No P&L trajectory data."

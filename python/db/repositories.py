@@ -288,7 +288,8 @@ class Database:
         await self.pool.execute(
             """
             UPDATE options_positions
-            SET status = 'closed', close_reason = $2, realized_pnl = $3, closed_at = NOW()
+            SET status = 'closed', close_reason = $2,
+                realized_pnl = realized_pnl + $3, closed_at = NOW()
             WHERE id = $1
             """,
             position_id,
@@ -707,14 +708,15 @@ class Database:
             """
             INSERT INTO position_reviews
                 (run_id, position_id, review_type, thesis_still_valid,
-                 recommended_action, reasoning)
-            VALUES ($1, $2, $3, $4, $5, $6)
+                 pnl_pct, recommended_action, reasoning)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             RETURNING id
             """,
             run_id,
             position_id,
             review_type,
             review_data.get("thesis_still_valid"),
+            review_data.get("pnl_pct"),
             review_data.get("recommended_action"),
             review_data.get("reasoning"),
         )
@@ -733,16 +735,25 @@ class Database:
         )
         return dict(row) if row else None
 
-    async def update_review_execution(self, review_id: int, status: str) -> None:
-        """Mark a position review as executed with timestamp and status."""
+    async def update_review_execution(
+        self,
+        review_id: int,
+        status: str,
+        executed_quantity: int | None = None,
+        executed_pnl: object = None,
+    ) -> None:
+        """Mark a position review as executed with timestamp, status, quantity, and P&L."""
         await self.pool.execute(
             """
             UPDATE position_reviews
-            SET executed_at = NOW(), executed_status = $2
+            SET executed_at = NOW(), executed_status = $2,
+                executed_quantity = $3, executed_pnl = $4
             WHERE id = $1
             """,
             review_id,
             status,
+            executed_quantity,
+            float(executed_pnl) if executed_pnl is not None else None,
         )
 
     async def get_deferred_reviews(self) -> list[dict]:
@@ -773,6 +784,60 @@ class Database:
             limit,
         )
         return [dict(r) for r in rows]
+
+    async def get_review_pnl_stats(self, position_id: int) -> dict:
+        """Get P&L stats from review history: peak, trend, consecutive holds."""
+        rows = await self.pool.fetch(
+            """
+            SELECT pnl_pct, recommended_action, created_at
+            FROM position_reviews
+            WHERE position_id = $1
+            ORDER BY created_at ASC
+            """,
+            position_id,
+        )
+        if not rows:
+            return {
+                "peak_pnl_pct": None,
+                "current_pnl_pct": None,
+                "drawdown_from_peak": None,
+                "consecutive_holds": 0,
+                "total_reviews": 0,
+                "pnl_trend": [],
+            }
+
+        pnl_values = [r["pnl_pct"] for r in rows if r["pnl_pct"] is not None]
+        actions = [r["recommended_action"] for r in rows]
+
+        peak_pnl = max(pnl_values) if pnl_values else None
+        current_pnl = pnl_values[-1] if pnl_values else None
+        drawdown = None
+        if peak_pnl is not None and current_pnl is not None:
+            drawdown = round(max(0, peak_pnl - current_pnl), 1)
+
+        # Count consecutive holds from the end
+        consecutive_holds = 0
+        for action in reversed(actions):
+            if action == "hold":
+                consecutive_holds += 1
+            else:
+                break
+
+        # Last 5 P&L values for trend display
+        pnl_trend = [
+            {"pnl_pct": round(r["pnl_pct"], 1), "date": r["created_at"].strftime("%m/%d")}
+            for r in rows
+            if r["pnl_pct"] is not None
+        ][-5:]
+
+        return {
+            "peak_pnl_pct": round(peak_pnl, 1) if peak_pnl is not None else None,
+            "current_pnl_pct": round(current_pnl, 1) if current_pnl is not None else None,
+            "drawdown_from_peak": drawdown,
+            "consecutive_holds": consecutive_holds,
+            "total_reviews": len(rows),
+            "pnl_trend": pnl_trend,
+        }
 
     async def get_position_research_chain(self, position_id: int) -> dict | None:
         """Return the full research chain for a position: position → rec → thesis → research + reviews."""
@@ -844,6 +909,28 @@ class Database:
             FROM position_reviews
             WHERE position_id = ANY($1)
               AND recommended_action = 'add'
+              AND executed_status = 'success'
+            ORDER BY created_at ASC
+            """,
+            position_ids,
+        )
+        result: dict[int, list] = {}
+        for r in rows:
+            pid = r["position_id"]
+            result.setdefault(pid, []).append(dict(r))
+        return result
+
+    async def get_reduce_events_for_positions(self, position_ids: list[int]) -> dict[int, list]:
+        """Batch-fetch executed reduce reviews for a set of positions."""
+        if not position_ids:
+            return {}
+        rows = await self.pool.fetch(
+            """
+            SELECT id, position_id, reasoning, created_at, executed_at,
+                   executed_quantity, executed_pnl
+            FROM position_reviews
+            WHERE position_id = ANY($1)
+              AND recommended_action IN ('reduce', 'close')
               AND executed_status = 'success'
             ORDER BY created_at ASC
             """,
