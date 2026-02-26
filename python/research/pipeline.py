@@ -6,7 +6,7 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 
-from research import edgar, earnings, flow, fred, news, premarket, sectors, technicals
+from research import edgar, earnings, flow, fred, news, premarket, regime, sectors, technicals
 
 logger = logging.getLogger(__name__)
 
@@ -36,10 +36,12 @@ class ResearchPipeline:
         ]
         labels = ["NEWS", "TECHNICALS", "OPTIONS FLOW", "EARNINGS", "MACRO", "SECTOR CONTEXT"]
 
-        # Add pre-market pricing for morning scans
+        # Add pre-market pricing and regime signal for morning scans
         if mode == "premarket":
             tasks.append(premarket.snapshot(ticker))
             labels.append("PRE-MARKET")
+            tasks.append(self._regime_report())
+            labels.append("MARKET REGIME")
 
         # Add Reddit sentiment for deep dives (helps gauge retail positioning)
         if mode == "weekly_deep_dive":
@@ -72,6 +74,15 @@ class ResearchPipeline:
                 sections.append(f"## {label}\n{result}")
 
         return "\n\n".join(sections)
+
+    async def compute_regime(self, watchlist_tickers: list[str] | None = None) -> dict:
+        """Run the market regime signal independently (for scheduler use)."""
+        return await regime.compute_regime(watchlist_tickers)
+
+    async def _regime_report(self) -> str:
+        """Compute regime and format as markdown for LLM context."""
+        signal = await regime.compute_regime()
+        return await regime.format_regime_report(signal)
 
     async def gather_batch(self, tickers: list[str], mode: str = "premarket") -> dict[str, str]:
         """Gather research for multiple tickers in parallel."""

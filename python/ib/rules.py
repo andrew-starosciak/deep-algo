@@ -9,7 +9,14 @@ from __future__ import annotations
 import logging
 from decimal import Decimal
 
-from ib.types import CloseReason, ManagerConfig, OptionsPosition, StopAction
+from ib.types import (
+    CloseReason,
+    ManagerConfig,
+    OptionsPosition,
+    RegimeAction,
+    RegimeSignal,
+    StopAction,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -137,3 +144,86 @@ def check_allocation(
         True,
         f"Approved: {utilization:.1f}% utilized, ${remaining:.0f} remaining capacity",
     )
+
+
+# ---------------------------------------------------------------------------
+# Market regime overrides
+# ---------------------------------------------------------------------------
+
+
+def check_regime_position(
+    pos: OptionsPosition, regime: RegimeSignal,
+) -> StopAction | None:
+    """Apply regime-level overrides to an existing position.
+
+    These fire BEFORE the LLM review — they are deterministic guardrails.
+
+    Rules (applied in order):
+    1. RISK_OFF (high confidence) + position losing → REDUCE (sell half)
+    2. RISK_OFF (high confidence) + position small runner → CLOSE
+    3. RISK_OFF (any confidence) + severe loss (>30%) → CLOSE
+    """
+    if regime.regime.value != "risk_off":
+        return None
+
+    pnl_pct = pos.pnl_pct()
+    is_losing = pos.unrealized_pnl < 0
+    is_runner = (
+        pos.original_quantity is not None
+        and pos.quantity <= max(1, pos.original_quantity // 4)
+    )
+
+    # Rule 3: Risk-off + severe loss → close regardless of confidence
+    if pnl_pct <= Decimal("-30"):
+        logger.warning(
+            "Regime override: CLOSE %s — RISK_OFF + severe loss (%.1f%%)",
+            pos.ticker, pnl_pct,
+        )
+        return StopAction(close_all=True, reason=CloseReason.REGIME_REDUCE)
+
+    # Only apply rules 1-2 with high confidence
+    if regime.confidence < 0.5:
+        return None
+
+    # Rule 2: Risk-off + small runner → close (protect the gains)
+    if is_runner and pnl_pct <= Decimal("0"):
+        logger.warning(
+            "Regime override: CLOSE runner %s — RISK_OFF + runner flat/negative",
+            pos.ticker,
+        )
+        return StopAction(close_all=True, reason=CloseReason.REGIME_REDUCE)
+
+    # Rule 1: Risk-off + losing → sell half
+    if is_losing and pos.quantity > 1:
+        half = pos.quantity // 2
+        if half > 0:
+            logger.warning(
+                "Regime override: REDUCE %s by %d — RISK_OFF + losing (%.1f%%)",
+                pos.ticker, half, pnl_pct,
+            )
+            return StopAction(close_all=False, quantity=half, reason=CloseReason.REGIME_REDUCE)
+
+    return None
+
+
+def check_regime_entry(regime: RegimeSignal) -> tuple[bool, str]:
+    """Check if a new position entry should proceed given current regime.
+
+    Returns (approved, reason).
+    """
+    if regime.action == RegimeAction.REDUCE_LOSERS:
+        return (
+            False,
+            f"Blocked: market regime is RISK_OFF (confidence={regime.confidence:.0%}). "
+            f"New entries deferred until regime improves. {regime.summary}",
+        )
+
+    if regime.action == RegimeAction.DEFER_ENTRIES:
+        return (
+            False,
+            f"Deferred: market regime uncertain ({regime.regime.value}, "
+            f"score={regime.score:.2f}). Wait for post-open confirmation. "
+            f"{regime.summary}",
+        )
+
+    return (True, f"Regime clear: {regime.summary}")

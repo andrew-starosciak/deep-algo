@@ -22,6 +22,10 @@ You are reviewing an open options position as part of pre-market research.
 
 {previous_reviews}
 
+## Market Regime
+
+{regime_signal}
+
 ## Recent News & Price Action
 
 {input}
@@ -29,6 +33,16 @@ You are reviewing an open options position as part of pre-market research.
 {review_patterns}
 
 ## Review Framework
+
+### Step 0: Market Regime Check (REQUIRED — before individual analysis)
+
+Read the Market Regime section above. This tells you whether the broad market is risk-on, neutral, or risk-off based on VIX, futures, pre-market breadth, global equities, and treasury yields.
+
+- **RISK_OFF regime**: The entire market is selling. Individual thesis quality is secondary — even good setups lose when the tide goes out. Apply a STRONG bias toward **reduce/close**. The bar for "hold" is much higher: the thesis must have a specific near-term catalyst that is independent of broad market direction (e.g., earnings tomorrow, FDA decision, merger vote).
+- **NEUTRAL regime with low calendar score**: High-impact economic data is expected today. Avoid "add" recommendations — wait for the data to print.
+- **RISK_ON regime**: Proceed with normal analysis. The macro environment supports holding.
+
+If the regime is RISK_OFF and you recommend "hold", you MUST explicitly explain why this specific position will be immune to the broad sell-off. "Stock-specific catalyst" is the ONLY valid exception.
 
 ### Step 1: Thesis Target Assessment (REQUIRED)
 
@@ -64,14 +78,16 @@ Apply these guidelines honestly:
 
 ### Mandatory Decision Tree (Apply IN ORDER — first match wins)
 
+0. **Regime RISK_OFF + position losing?** → **REDUCE** (macro override — do not fight the tape). Only exception: stock-specific catalyst within 48 hours.
 1. **Thesis timeline expired?** If >75% of catalyst timeline elapsed AND <25% of expected move achieved → **CLOSE** or **REDUCE**
 2. **Severe drawdown?** If peak drawdown >30pp → **REDUCE** (unless a NEW catalyst announced in the last 48 hours)
 3. **Moderate drawdown + stale holds?** If peak drawdown >20pp AND 3+ consecutive holds → **REDUCE**
 4. **Runner position?** If <10% of original contracts remain (profit targets already captured most gains) AND P&L on remaining is flat/negative → **CLOSE** (the trade succeeded, take the win)
 5. **Thesis invalidated?** If thesis_still_valid = false → **CLOSE**
-6. **On track?** If P&L improving or stable AND thesis timeline on pace → **HOLD**
-7. **New conviction?** If NEW catalyst (not restatement of original thesis) AND allocation room → **ADD**
-8. **None of the above?** Default to **REDUCE** — when uncertain, de-risk
+6. **Regime RISK_OFF + position profitable?** → **HOLD** with tighter leash (set mental stop at breakeven). Do NOT **ADD** during risk-off.
+7. **On track?** If P&L improving or stable AND thesis timeline on pace → **HOLD**
+8. **New conviction?** If NEW catalyst (not restatement of original thesis) AND allocation room AND regime is not RISK_OFF → **ADD**
+9. **None of the above?** Default to **REDUCE** — when uncertain, de-risk
 
 ### Anti-Bias Rules (HARD CONSTRAINTS)
 

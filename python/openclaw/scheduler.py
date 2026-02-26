@@ -101,11 +101,13 @@ class WorkflowScheduler:
         self.auto_approve = auto_approve
         self._position_manager = None
         self._cron_jobs: list[_CronJob] = []
+        self._current_regime: dict | None = None  # Latest regime signal
 
     def _register_cron_jobs(self) -> None:
         """Register all scheduled jobs."""
         self._cron_jobs = [
             _CronJob("premarket_research", self._premarket_research, 8, 0, MON_FRI),
+            _CronJob("post_open_regime_check", self._post_open_regime_check, 9, 35, MON_FRI),
             _CronJob("midday_position_review", self._midday_position_review, 12, 30, MON_FRI),
             _CronJob("postmarket_position_review", self._postmarket_position_review, 16, 30, MON_FRI),
             _CronJob("weekly_deep_dive", self._weekly_deep_dive, 10, 0, SAT),
@@ -266,12 +268,194 @@ class WorkflowScheduler:
                 await self.db.update_review_execution(review_id, "failed")
 
     async def _premarket_research(self) -> None:
-        """Run trade-thesis workflow for each watchlist ticker."""
+        """Run market regime check, then trade-thesis workflow for each ticker."""
         logger.info("Pre-market research starting")
         tickers = await self._get_watchlist_tickers()
 
+        # Run regime signal FIRST — this gates everything else
+        await self._update_regime(tickers)
+
+        regime = self._current_regime
+        if regime:
+            regime_str = regime.get("regime", "neutral").upper()
+            action = regime.get("action", "proceed")
+            score = regime.get("score", 0.5)
+            logger.info(
+                "Market regime: %s (score=%.2f, action=%s)",
+                regime_str, score, action,
+            )
+
+            if self.notifier:
+                from research.regime import format_regime_report
+                report = await format_regime_report(regime)
+                await self.notifier.send(f"**Pre-Market Regime Check**\n{report}")
+
+            # Apply regime overrides to existing positions
+            await self._apply_regime_overrides(regime)
+
+            # Block new entries if regime says defer/reduce
+            if action in ("defer", "reduce"):
+                logger.info(
+                    "Regime action=%s — skipping new thesis generation, "
+                    "will re-check at 9:35 AM post-open",
+                    action,
+                )
+                # Still run position reviews for open positions
+                for ticker in tickers:
+                    try:
+                        open_positions = await self.db.get_open_positions_for_ticker(ticker)
+                        if open_positions:
+                            await self._run_position_review(ticker, open_positions)
+                    except Exception:
+                        logger.warning("Failed to review %s during regime defer", ticker)
+                return
+
         for ticker in tickers:
             await self._run_thesis_for_ticker(ticker)
+
+    async def _update_regime(self, tickers: list[str] | None = None) -> None:
+        """Compute and cache the current market regime signal."""
+        try:
+            from research.regime import compute_regime
+            self._current_regime = await compute_regime(tickers)
+        except Exception:
+            logger.exception("Regime computation failed — defaulting to neutral")
+            self._current_regime = None
+
+    async def _apply_regime_overrides(self, regime_signal: dict) -> None:
+        """Apply deterministic regime rules to all open positions."""
+        from ib.rules import check_regime_position
+        from ib.types import OptionsPosition as _OP, RegimeSignal
+
+        try:
+            regime = RegimeSignal(**{
+                k: v for k, v in regime_signal.items() if k != "raw"
+            })
+        except Exception:
+            logger.warning("Could not parse regime signal for overrides", exc_info=True)
+            return
+
+        if regime.regime.value != "risk_off":
+            return
+
+        try:
+            all_open = await self.db.get_open_positions()
+        except Exception:
+            logger.exception("Failed to fetch positions for regime overrides")
+            return
+
+        for pos_data in all_open:
+            try:
+                pos = _OP(**pos_data)
+                action = check_regime_position(pos, regime)
+                if action is None:
+                    continue
+
+                # Execute the override
+                if self._position_manager:
+                    if action.close_all:
+                        logger.warning(
+                            "REGIME OVERRIDE: closing %s (reason=%s)",
+                            pos.ticker, action.reason,
+                        )
+                    else:
+                        logger.warning(
+                            "REGIME OVERRIDE: reducing %s by %d (reason=%s)",
+                            pos.ticker, action.quantity, action.reason,
+                        )
+
+                    # Defer actual execution to market hours — IB will queue MKT orders
+                    now_et = _dt.datetime.now(ET)
+                    market_open = now_et.replace(hour=9, minute=30, second=0, microsecond=0)
+                    market_close = now_et.replace(hour=16, minute=0, second=0, microsecond=0)
+                    if now_et < market_open or now_et > market_close:
+                        logger.info(
+                            "Regime override for %s deferred until market open",
+                            pos.ticker,
+                        )
+                        # Save as a deferred review so _execute_deferred_reviews picks it up
+                        review_data = {
+                            "recommended_action": "close" if action.close_all else "reduce",
+                            "thesis_still_valid": False,
+                            "reasoning": f"Regime override: {regime.summary}",
+                        }
+                        await self.db.save_position_review(
+                            run_id=f"regime-{now_et.strftime('%Y%m%d-%H%M')}",
+                            position_id=pos.id,
+                            review_type="regime_override",
+                            review_data=review_data,
+                        )
+                    else:
+                        await self._position_manager._execute_stop_action(pos, action)
+
+                    if self.notifier:
+                        action_str = "CLOSE" if action.close_all else f"REDUCE by {action.quantity}"
+                        await self.notifier.send(
+                            f"**REGIME OVERRIDE: {action_str} {pos.ticker}**\n"
+                            f"Reason: {action.reason.value}\n"
+                            f"P&L: {pos.pnl_pct():+.1f}%\n"
+                            f"Regime: {regime.summary}"
+                        )
+            except Exception:
+                ticker = pos_data.get("ticker", "?")
+                logger.exception("Regime override failed for %s", ticker)
+
+    async def _post_open_regime_check(self) -> None:
+        """9:35 AM ET — re-check regime 5 minutes after market open.
+
+        Catches scenarios where pre-market was flat but the open sells off.
+        If pre-market deferred entries, this decides whether to proceed or cancel.
+        """
+        logger.info("Post-open regime check starting")
+        tickers = await self._get_watchlist_tickers()
+
+        premarket_regime = self._current_regime
+        await self._update_regime(tickers)
+        regime = self._current_regime
+
+        if not regime:
+            logger.info("Post-open regime check: no data, proceeding normally")
+            return
+
+        regime_str = regime.get("regime", "neutral").upper()
+        action = regime.get("action", "proceed")
+        score = regime.get("score", 0.5)
+
+        logger.info(
+            "Post-open regime: %s (score=%.2f, action=%s)",
+            regime_str, score, action,
+        )
+
+        # Compare to pre-market regime
+        premarket_score = premarket_regime.get("score", 0.5) if premarket_regime else 0.5
+        score_change = score - premarket_score
+
+        if self.notifier:
+            from research.regime import format_regime_report
+            report = await format_regime_report(regime)
+            direction = "improved" if score_change > 0.05 else (
+                "deteriorated" if score_change < -0.05 else "unchanged"
+            )
+            await self.notifier.send(
+                f"**Post-Open Regime Check (9:35 AM)**\n"
+                f"{report}\n"
+                f"Change from pre-market: {direction} ({score_change:+.2f})"
+            )
+
+        # If regime deteriorated at open, apply overrides
+        if regime.get("regime") == "risk_off" and score_change < -0.05:
+            logger.warning(
+                "Regime deteriorated at open (%.2f → %.2f) — applying overrides",
+                premarket_score, score,
+            )
+            await self._apply_regime_overrides(regime)
+
+        # If pre-market deferred entries and regime is now clear, run thesis generation
+        premarket_action = premarket_regime.get("action") if premarket_regime else None
+        if premarket_action in ("defer", "reduce") and action == "proceed":
+            logger.info("Regime cleared post-open — running deferred thesis generation")
+            for ticker in tickers:
+                await self._run_thesis_for_ticker(ticker)
 
     async def _midday_position_review(self) -> None:
         """12:30 PM ET — review open positions + scan watchlist for new opportunities."""
@@ -405,6 +589,22 @@ class WorkflowScheduler:
         ):
             logger.info("No actionable recommendation for %s", ticker)
             return
+
+        # Check regime gate for new entries
+        if self._current_regime:
+            from ib.rules import check_regime_entry
+            from ib.types import RegimeSignal
+
+            try:
+                regime = RegimeSignal(**{
+                    k: v for k, v in self._current_regime.items() if k != "raw"
+                })
+                approved, reason = check_regime_entry(regime)
+                if not approved:
+                    logger.info("Regime blocked new entry for %s: %s", ticker, reason)
+                    return
+            except Exception:
+                logger.warning("Regime entry check failed for %s", ticker, exc_info=True)
 
         # Programmatic contract selection using real IB data
         if thesis.recommended_contract is None:

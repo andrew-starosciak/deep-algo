@@ -99,6 +99,33 @@ class OptionsPosition(BaseModel):
         return (self.expiry - today).days
 
 
+class MarketRegime(StrEnum):
+    RISK_ON = "risk_on"
+    NEUTRAL = "neutral"
+    RISK_OFF = "risk_off"
+
+
+class RegimeAction(StrEnum):
+    """Action the regime filter recommends for portfolio management."""
+
+    PROCEED = "proceed"       # No macro concern — business as usual
+    DEFER_ENTRIES = "defer"   # Delay new entries until post-open confirmation
+    REDUCE_LOSERS = "reduce"  # Close/reduce losing positions proactively
+    ALERT = "alert"           # High-confidence risk-off — notify for manual review
+
+
+class RegimeSignal(BaseModel):
+    """Output of the market regime detector."""
+
+    regime: MarketRegime
+    confidence: float = Field(ge=0.0, le=1.0)
+    score: float = Field(ge=0.0, le=1.0, description="0=max fear, 1=max greed")
+    action: RegimeAction
+    factors: dict[str, float] = Field(default_factory=dict)
+    summary: str = ""
+    timestamp: _dt.datetime = Field(default_factory=lambda: _dt.datetime.now(_dt.UTC))
+
+
 class CloseReason(StrEnum):
     HARD_STOP = "stop_loss"
     PROFIT_TARGET = "profit_target"
@@ -108,6 +135,7 @@ class CloseReason(StrEnum):
     THESIS_INVALIDATED = "thesis_invalid"
     REVIEW_CLOSE = "review_close"
     REVIEW_REDUCE = "review_reduce"
+    REGIME_REDUCE = "regime_reduce"
 
 
 @dataclass
