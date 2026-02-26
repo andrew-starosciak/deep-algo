@@ -117,7 +117,8 @@ function OpenPositionRows({ positions }: { positions: PositionItem[] }) {
         const realized = parseFloat(p.realized_pnl);
         const totalPnL = unrealized + realized;
         const pnlPct = cost > 0 ? (unrealized / cost) * 100 : 0;
-        const originalCost = cost + realized;
+        const origQty = p.original_quantity ?? p.quantity;
+        const originalCost = origQty * parseFloat(p.avg_fill_price) * 100;
         const totalPct = originalCost > 0 ? (totalPnL / originalCost) * 100 : 0;
         const dte = daysToExpiry(p.expiry);
         return { ...p, cost, unrealized, realized, totalPnL, pnlPct, totalPct, dte, hasRealized: realized !== 0 };
@@ -185,7 +186,12 @@ function OpenPositionRows({ positions }: { positions: PositionItem[] }) {
         </thead>
         <tbody>
           {sorted.map((p) => {
-            const addEvents = (p as PositionItem & { add_events?: { id: number; created_at: string; reasoning: string }[] }).add_events;
+            const ext = p as PositionItem & {
+              add_events?: { id: number; created_at: string; reasoning: string }[];
+              reduce_events?: { id: number; created_at: string; reasoning: string; executed_quantity: number | null; executed_pnl: number | string | null }[];
+            };
+            const addEvents = ext.add_events;
+            const reduceEvents = ext.reduce_events;
             return (
               <Fragment key={p.id}>
                 <tr
@@ -253,6 +259,31 @@ function OpenPositionRows({ positions }: { positions: PositionItem[] }) {
                   >
                     <td colSpan={11} className="py-1 px-2 pl-6 text-xs text-text-secondary">
                       <span className="text-accent mr-1">+ADD</span>
+                      {formatDateTime(ev.created_at)}
+                      {ev.reasoning && (
+                        <span className="ml-2 italic truncate inline-block max-w-[300px] align-bottom">
+                          &ldquo;{ev.reasoning.slice(0, 80)}{ev.reasoning.length > 80 ? "..." : ""}&rdquo;
+                        </span>
+                      )}
+                      <span className="ml-2 text-accent hover:underline">View &rarr;</span>
+                    </td>
+                  </tr>
+                ))}
+                {reduceEvents && reduceEvents.length > 0 && reduceEvents.map((ev) => (
+                  <tr
+                    key={`reduce-${ev.id}`}
+                    className="hover:bg-bg-hover cursor-pointer"
+                    onClick={() => router.push(`/position?id=${p.id}#reviews`)}
+                  >
+                    <td colSpan={11} className="py-1 px-2 pl-6 text-xs text-text-secondary">
+                      <span className="text-loss mr-1">
+                        &minus;REDUCE{ev.executed_quantity ? ` (${ev.executed_quantity})` : ""}
+                      </span>
+                      {ev.executed_pnl != null && (
+                        <span className={`mr-1 font-medium ${getPnLColor(parseFloat(String(ev.executed_pnl)))}`}>
+                          {formatPnL(parseFloat(String(ev.executed_pnl)))}
+                        </span>
+                      )}
                       {formatDateTime(ev.created_at)}
                       {ev.reasoning && (
                         <span className="ml-2 italic truncate inline-block max-w-[300px] align-bottom">

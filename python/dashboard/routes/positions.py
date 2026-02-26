@@ -22,13 +22,14 @@ async def list_positions(
     rows = await db.get_all_positions(status=s)
     positions = [serialize_row(r) for r in rows]
 
-    # Attach add-on events to each position
+    # Attach add-on and reduce events to each position
     ids = [r["id"] for r in rows]
     add_events = await db.get_add_events_for_positions(ids)
+    reduce_events = await db.get_reduce_events_for_positions(ids)
     for p in positions:
         pid = p["id"]
-        events = add_events.get(pid, [])
-        p["add_events"] = [serialize_row(e) for e in events]
+        p["add_events"] = [serialize_row(e) for e in add_events.get(pid, [])]
+        p["reduce_events"] = [serialize_row(e) for e in reduce_events.get(pid, [])]
 
     return {"count": len(positions), "positions": positions}
 
