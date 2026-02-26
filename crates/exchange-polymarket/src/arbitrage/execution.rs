@@ -39,6 +39,8 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use thiserror::Error;
 
+use super::types::L2OrderBook;
+
 // =============================================================================
 // Order Types
 // =============================================================================
@@ -632,6 +634,13 @@ pub trait PolymarketExecutor: Send + Sync {
     async fn credit_balance(&self, _amount: Decimal) -> Result<(), ExecutionError> {
         // Default no-op for live executors
         Ok(())
+    }
+
+    /// Fetches the L2 order book for a token.
+    ///
+    /// Live executors query the CLOB REST API; paper executors return None.
+    async fn get_book(&self, _token_id: &str) -> Option<L2OrderBook> {
+        None
     }
 
     /// Returns effective balance: USDC + value of redeemable positions.

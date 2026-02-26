@@ -22,6 +22,7 @@
 
 use crate::arbitrage::directional_detector::{Direction, DirectionalSignal};
 use crate::models::{Coin, MarketDuration};
+use crate::websocket::{PolymarketWebSocket, WebSocketConfig};
 use crate::GammaClient;
 use chrono::{Timelike, Utc};
 use nonzero_ext::nonzero;
@@ -36,6 +37,13 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{mpsc, RwLock};
 use tracing::{debug, info, warn};
+
+/// Shared handle to a live WebSocket book source.
+///
+/// The runner updates this at each window boundary with a new WebSocket
+/// connection subscribed to the current token IDs. The executor reads
+/// from it for instant `best_ask()` lookups instead of REST calls.
+pub type SharedBookSource = Arc<parking_lot::RwLock<Option<PolymarketWebSocket>>>;
 
 /// Errors from the CLOB timing runner.
 #[derive(Error, Debug)]
@@ -168,18 +176,25 @@ pub struct ClobTimingRunner {
     signal_tx: mpsc::Sender<DirectionalSignal>,
     should_stop: Arc<AtomicBool>,
     stats: Arc<RwLock<ClobTimingRunnerStats>>,
+    /// Shared WebSocket book source (updated at each window boundary).
+    book_source: SharedBookSource,
 }
 
 impl ClobTimingRunner {
     /// Creates a new CLOB timing runner.
     ///
-    /// Returns the runner and a channel to receive signals.
-    pub fn new(config: ClobTimingConfig) -> (Self, mpsc::Receiver<DirectionalSignal>) {
+    /// Returns the runner, a channel to receive signals, and a shared book
+    /// source that provides real-time WebSocket order book data.
+    pub fn new(
+        config: ClobTimingConfig,
+    ) -> (Self, mpsc::Receiver<DirectionalSignal>, SharedBookSource) {
         let (signal_tx, signal_rx) = mpsc::channel(config.signal_buffer_size);
 
         let gamma_client = GammaClient::with_rate_limit(
             std::num::NonZeroU32::new(config.gamma_rate_limit).unwrap_or(nonzero!(30u32)),
         );
+
+        let book_source: SharedBookSource = Arc::new(parking_lot::RwLock::new(None));
 
         let runner = Self {
             config,
@@ -187,9 +202,10 @@ impl ClobTimingRunner {
             signal_tx,
             should_stop: Arc::new(AtomicBool::new(false)),
             stats: Arc::new(RwLock::new(ClobTimingRunnerStats::default())),
+            book_source: Arc::clone(&book_source),
         };
 
-        (runner, signal_rx)
+        (runner, signal_rx, book_source)
     }
 
     /// Returns a handle to stop the runner.
@@ -240,6 +256,12 @@ impl ClobTimingRunner {
         loop {
             if self.should_stop.load(Ordering::SeqCst) {
                 info!("CLOB timing runner stopping");
+                // Clean up WebSocket connection
+                let prev = self.book_source.read().clone();
+                if let Some(ws) = prev {
+                    ws.shutdown().await;
+                }
+                *self.book_source.write() = None;
                 return Ok(());
             }
 
@@ -259,6 +281,9 @@ impl ClobTimingRunner {
 
                 match self.discover_markets().await {
                     Ok(states) => {
+                        // Connect WebSocket for real-time book data on new token IDs
+                        self.connect_book_ws(&states).await;
+
                         coin_states = states;
                         current_window_start_ms = Some(window_start_ms);
 
@@ -384,6 +409,69 @@ impl ClobTimingRunner {
         }
 
         Ok(states)
+    }
+
+    /// Connects (or reconnects) the WebSocket book feed for the current window's tokens.
+    ///
+    /// Shuts down any existing connection, then subscribes to all Up/Down token IDs
+    /// so the executor can read live `best_ask()` without a REST round-trip.
+    async fn connect_book_ws(&self, coin_states: &[CoinWindowState]) {
+        // Shutdown previous WebSocket if any
+        {
+            let prev = self.book_source.read().clone();
+            if let Some(ws) = prev {
+                ws.shutdown().await;
+            }
+        }
+
+        // Collect all token IDs (Up + Down for each coin)
+        let token_ids: Vec<String> = coin_states
+            .iter()
+            .flat_map(|s| vec![s.up_token_id.clone(), s.down_token_id.clone()])
+            .collect();
+
+        if token_ids.is_empty() {
+            *self.book_source.write() = None;
+            return;
+        }
+
+        info!(
+            tokens = token_ids.len(),
+            "Connecting WebSocket book feed for window"
+        );
+
+        match PolymarketWebSocket::connect(token_ids, WebSocketConfig::default()).await {
+            Ok((ws, event_rx)) => {
+                // Spawn a drain task to keep the event channel alive.
+                // The WebSocket connection loop writes to event_tx; if the rx is
+                // dropped, future refactors that break-on-send-error would kill
+                // the connection. Draining keeps the channel open.
+                tokio::spawn(async move {
+                    let mut rx = event_rx;
+                    while rx.recv().await.is_some() {}
+                });
+
+                // Wait for at least one snapshot with liquidity, up to 2s
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    if ws.get_all_books().values().any(|b| b.has_liquidity()) {
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        warn!("WebSocket snapshots not received within 2s, proceeding with REST fallback");
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+
+                *self.book_source.write() = Some(ws);
+                info!("WebSocket book feed connected");
+            }
+            Err(e) => {
+                warn!(error = %e, "WebSocket book feed failed, will use REST fallback");
+                *self.book_source.write() = None;
+            }
+        }
     }
 
     /// Polls Gamma for current prices and checks for displacement signals.
@@ -635,14 +723,14 @@ mod tests {
     #[test]
     fn test_runner_creation() {
         let config = ClobTimingConfig::default();
-        let (runner, _rx) = ClobTimingRunner::new(config);
+        let (runner, _rx, _book_source) = ClobTimingRunner::new(config);
         assert!(!runner.should_stop.load(Ordering::SeqCst));
     }
 
     #[test]
     fn test_stop_handle() {
         let config = ClobTimingConfig::default();
-        let (runner, _rx) = ClobTimingRunner::new(config);
+        let (runner, _rx, _book_source) = ClobTimingRunner::new(config);
         let stop = runner.stop_handle();
         stop.store(true, Ordering::SeqCst);
         assert!(runner.should_stop.load(Ordering::SeqCst));

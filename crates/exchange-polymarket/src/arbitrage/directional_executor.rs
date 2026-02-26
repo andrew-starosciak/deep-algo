@@ -15,7 +15,7 @@
 //! └── Render dashboard (or log in verbose mode)
 //! ```
 
-use crate::arbitrage::clob_timing_runner::ClobTimingRunnerStats;
+use crate::arbitrage::clob_timing_runner::{ClobTimingRunnerStats, SharedBookSource};
 use crate::arbitrage::directional_detector::{Direction, DirectionalSignal};
 use crate::arbitrage::directional_runner::DirectionalRunnerStats;
 use crate::arbitrage::execution::{
@@ -377,6 +377,8 @@ pub struct DirectionalExecutor<E: PolymarketExecutor> {
     session_id: String,
     /// Trading mode string (paper/live/observe).
     mode: String,
+    /// Shared WebSocket book source for instant best_ask lookups.
+    book_source: Option<SharedBookSource>,
 }
 
 impl<E: PolymarketExecutor> DirectionalExecutor<E> {
@@ -412,6 +414,7 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
             db_pool: None,
             session_id,
             mode: "paper".to_string(),
+            book_source: None,
         }
     }
 
@@ -454,7 +457,17 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
             db_pool: Some(db_pool),
             session_id,
             mode,
+            book_source: None,
         }
+    }
+
+    /// Sets a shared WebSocket book source for instant best_ask lookups.
+    ///
+    /// When set, the executor reads order book data from the live WebSocket feed
+    /// instead of making a REST API call, reducing order placement latency by
+    /// ~200-500ms.
+    pub fn set_book_source(&mut self, source: SharedBookSource) {
+        self.book_source = Some(source);
     }
 
     /// Sets the runner stats handle for dashboard display (directional-auto mode).
@@ -638,6 +651,12 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
 
         // Check edge threshold
         if signal.estimated_edge < self.config.min_edge {
+            debug!(
+                coin = signal.coin,
+                edge = format!("{:.4}", signal.estimated_edge),
+                min_edge = format!("{:.4}", self.config.min_edge),
+                "Signal skipped: edge below threshold"
+            );
             let mut stats = self.stats.write().await;
             stats.signals_skipped += 1;
             return;
@@ -655,6 +674,12 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
             self.config.max_position_per_window,
             self.config.max_trades_per_window,
         ) {
+            warn!(
+                coin = signal.coin,
+                window_cost = %self.window_tracker.total_cost,
+                window_trades = self.window_tracker.trade_count,
+                "Signal skipped: window position limit reached"
+            );
             let mut stats = self.stats.write().await;
             stats.signals_skipped += 1;
             return;
@@ -687,6 +712,13 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
             ) {
                 Some(size) => size,
                 None => {
+                    warn!(
+                        coin = signal.coin,
+                        win_prob = format!("{:.3}", signal.win_probability),
+                        entry_price = %signal.entry_price,
+                        balance = %balance,
+                        "Signal skipped: Kelly sizer returned no bet"
+                    );
                     let mut stats = self.stats.write().await;
                     stats.signals_skipped += 1;
                     return;
@@ -694,40 +726,47 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
             }
         };
 
-        // Calculate shares: shares = bet_size / entry_price
-        let shares = if signal.entry_price > Decimal::ZERO {
-            (bet_size / signal.entry_price).round_dp(2)
-        } else {
-            let mut stats = self.stats.write().await;
-            stats.signals_skipped += 1;
-            return;
-        };
-
-        if shares < dec!(1) {
-            let mut stats = self.stats.write().await;
-            stats.signals_skipped += 1;
-            return;
-        }
-
         // Query the actual order book to get best ask price.
         // Gamma outcomePrices are stale mid/last-traded prices — using them
         // directly causes FAK orders to land below the actual ask and never fill.
-        let book_ask = self
-            .executor
-            .get_book(&signal.entry_token_id)
-            .await
-            .and_then(|b| b.best_ask());
+        //
+        // Priority: WebSocket book (instant) → REST book (~200-500ms) → Gamma + slippage
+        let ws_ask = self.book_source.as_ref().and_then(|source| {
+            source
+                .read()
+                .as_ref()
+                .and_then(|ws| ws.get_book(&signal.entry_token_id))
+                .and_then(|b| b.best_ask())
+        });
 
-        let base_price = if let Some(ask) = book_ask {
+        let book_ask = if let Some(ask) = ws_ask {
             debug!(
                 coin = signal.coin,
                 gamma_price = %signal.entry_price,
-                book_ask = %ask,
-                "Using CLOB book best_ask instead of Gamma price"
+                ws_ask = %ask,
+                "Using WebSocket best_ask (instant)"
             );
+            Some(ask)
+        } else {
+            // Fallback to REST API if WebSocket unavailable
+            self.executor
+                .get_book(&signal.entry_token_id)
+                .await
+                .and_then(|b| b.best_ask())
+        };
+
+        let base_price = if let Some(ask) = book_ask {
+            if ws_ask.is_none() {
+                debug!(
+                    coin = signal.coin,
+                    gamma_price = %signal.entry_price,
+                    book_ask = %ask,
+                    "Using REST book best_ask (fallback)"
+                );
+            }
             ask
         } else {
-            // Fallback to Gamma price + slippage if book query fails
+            // Fallback to Gamma price + slippage if both book sources fail
             signal.entry_price + self.config.buy_slippage
         };
 
@@ -736,6 +775,35 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
         let buffer = if book_ask.is_some() { dec!(0.01) } else { Decimal::ZERO };
         let aggressive_price = ((base_price + buffer) * dec!(100)).ceil() / dec!(100);
         let aggressive_price = aggressive_price.min(self.config.max_entry_price);
+
+        // Calculate shares using the actual order price (not signal price) so that
+        // shares * aggressive_price <= bet_size and we don't exceed max_order_value.
+        // MUST floor (truncate) to 2dp — round_dp can round UP, causing value > bet_size.
+        let shares = if aggressive_price > Decimal::ZERO {
+            (bet_size / aggressive_price * dec!(100)).floor() / dec!(100)
+        } else {
+            warn!(
+                coin = signal.coin,
+                aggressive_price = %aggressive_price,
+                "Signal skipped: aggressive price is zero"
+            );
+            let mut stats = self.stats.write().await;
+            stats.signals_skipped += 1;
+            return;
+        };
+
+        if shares < dec!(1) {
+            warn!(
+                coin = signal.coin,
+                shares = %shares,
+                aggressive_price = %aggressive_price,
+                bet_size = %bet_size,
+                "Signal skipped: shares below minimum (1)"
+            );
+            let mut stats = self.stats.write().await;
+            stats.signals_skipped += 1;
+            return;
+        }
 
         // Submit buy order at slippage-adjusted price.
         // FAK primary mode: better for thin-liquidity markets (partial fills > zero fills).
@@ -785,10 +853,13 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
                     "Retrying with FAK order"
                 );
 
+                // Recalculate shares for the retry price (floor to 2dp) so that
+                // shares * retry_price <= bet_size and we don't exceed max_order_value.
+                let retry_shares = (bet_size / retry_price * dec!(100)).floor() / dec!(100);
                 let retry_order = OrderParams::buy_fak(
                     &signal.entry_token_id,
                     retry_price,
-                    shares,
+                    retry_shares,
                 );
 
                 match self.executor.submit_order(retry_order).await {

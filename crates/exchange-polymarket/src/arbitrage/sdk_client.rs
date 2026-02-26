@@ -1084,6 +1084,31 @@ impl ClobClient {
         // Convert to OrderResult and attach HTTP latency
         let mut result = self.parse_order_response(params, order_response)?;
         result.latency_ms = Some(http_latency_ms);
+
+        // For partial fills, poll order status to get actual matched size
+        if result.status == OrderStatus::PartiallyFilled {
+            match self.get_order_status(&result.order_id).await {
+                Ok(status_result) if status_result.filled_size > Decimal::ZERO => {
+                    info!(
+                        order_id = %result.order_id,
+                        filled = %status_result.filled_size,
+                        requested = %params.size,
+                        "Partial fill size confirmed via status poll"
+                    );
+                    result.filled_size = status_result.filled_size;
+                    if let Some(price) = status_result.avg_fill_price {
+                        result.avg_fill_price = Some(price);
+                    }
+                }
+                Ok(_) => {
+                    warn!(order_id = %result.order_id, "Partial fill but status shows zero matched");
+                }
+                Err(e) => {
+                    warn!(order_id = %result.order_id, error = %e, "Failed to poll partial fill status, using requested size");
+                }
+            }
+        }
+
         Ok(result)
     }
 
@@ -1462,8 +1487,9 @@ impl ClobClient {
             }
         };
 
-        // For now, assume full fill if status is Filled
-        let (filled_size, avg_price) = if status == OrderStatus::Filled {
+        // For partial fills, filled_size is unknown from the POST response alone.
+        // The caller (submit_order) polls get_order_status to get the actual size.
+        let (filled_size, avg_price) = if status == OrderStatus::Filled || status == OrderStatus::PartiallyFilled {
             (params.size, Some(params.price))
         } else {
             (Decimal::ZERO, None)

@@ -259,6 +259,7 @@ pub use data_service::{
 // CLOB first-move timing strategy
 pub use clob_timing_runner::{
     ClobTimingConfig, ClobTimingRunner, ClobTimingRunnerError, ClobTimingRunnerStats,
+    SharedBookSource,
 };
 
 // Single-leg directional trading

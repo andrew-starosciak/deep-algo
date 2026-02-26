@@ -63,6 +63,7 @@ use super::metrics::ArbitrageMetrics;
 use super::rate_limiter::{ClobRateLimiter, RateLimiterConfig};
 use super::sdk_client::{ClobClient, ClobClientConfig, ClobError};
 use super::signer::{Wallet, WalletConfig, WalletError};
+use super::types::L2OrderBook;
 
 // =============================================================================
 // Constants
@@ -1017,6 +1018,17 @@ impl PolymarketExecutor for LiveExecutor {
         }
 
         Ok(balance)
+    }
+
+    async fn get_book(&self, token_id: &str) -> Option<L2OrderBook> {
+        self.wait_for_read().await;
+        match self.client.get_clob_book(token_id).await {
+            Ok(book) => Some(book),
+            Err(e) => {
+                tracing::warn!(token_id = %token_id, error = %e, "Failed to fetch order book");
+                None
+            }
+        }
     }
 
     async fn get_effective_balance(&self) -> Result<Decimal, ExecutionError> {

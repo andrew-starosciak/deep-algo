@@ -116,6 +116,11 @@ pub struct ClobTimingArgs {
     /// UTC hours to skip signal generation (comma-separated, e.g., "4,9,21,22,23").
     #[arg(long, default_value = "4,9,21,22,23")]
     pub exclude_hours: String,
+
+    /// Use FAK (Fill-and-Kill) as primary order type instead of FOK.
+    /// Allows partial fills — better when book liquidity is thin.
+    #[arg(long)]
+    pub use_fak: bool,
 }
 
 impl ClobTimingArgs {
@@ -239,11 +244,11 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
         max_entry_price: Decimal::from_str(&format!("{:.2}", args.max_entry_price))
             .unwrap_or(dec!(0.85)),
         market_duration,
-        use_fak_primary: is_5m,
+        use_fak_primary: args.use_fak || is_5m,
     };
 
-    // Create runner
-    let (runner, signal_rx) = ClobTimingRunner::new(runner_config);
+    // Create runner (returns shared WebSocket book source for executor)
+    let (runner, signal_rx, book_source) = ClobTimingRunner::new(runner_config);
     let runner_stop = runner.stop_handle();
     let runner_stats = runner.stats();
 
@@ -266,12 +271,16 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
                 db_pool,
                 session_id,
                 mode_str,
+                Some(book_source),
             )
             .await
         }
         ExecutionMode::Live => {
             let mut live_config = LiveExecutorConfig::mainnet();
             live_config.hard_limits = HardLimits::micro_testing();
+            // micro_testing sets max_daily_volume=$100 which caps us at ~10 fills/day.
+            // For 24h sessions with 4 coins, allow up to $2000 daily volume.
+            live_config.hard_limits.max_daily_volume = dec!(2000);
             // 15-min crypto markets have feesEnabled=true with 10% taker fee.
             // neg_risk is false for these markets (standard CTF exchange).
             live_config.clob_config.taker_fee_bps = 1000;
@@ -300,6 +309,7 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
                 db_pool,
                 session_id,
                 mode_str,
+                Some(book_source),
             )
             .await
         }
@@ -318,6 +328,7 @@ async fn run_with_executor<E: PolymarketExecutor + 'static>(
     db_pool: Option<PgPool>,
     session_id: Option<String>,
     mode: String,
+    book_source: Option<algo_trade_polymarket::arbitrage::clob_timing_runner::SharedBookSource>,
 ) -> Result<()> {
     let duration_label = config.market_duration.slug_label().to_uppercase();
     let mut dir_executor = match db_pool {
@@ -326,6 +337,9 @@ async fn run_with_executor<E: PolymarketExecutor + 'static>(
     };
     dir_executor.set_dashboard_title(&format!("CLOB {} First-Move Timing Strategy", duration_label));
     dir_executor.set_clob_timing_stats(runner_stats);
+    if let Some(source) = book_source {
+        dir_executor.set_book_source(source);
+    }
     let executor_stop = dir_executor.stop_handle();
 
     // Spawn runner
