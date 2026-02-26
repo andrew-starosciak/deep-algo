@@ -645,9 +645,10 @@ async def test_review_close_tsla(manager, mock_db, mock_ib):
         filled_at=_dt.datetime.now(_dt.UTC),
     )
 
-    result = await manager.execute_review(review, pos)
+    status, qty, pnl = await manager.execute_review(review, pos)
 
-    assert result == "success"
+    assert status == "success"
+    assert qty == 3  # full close
     mock_ib.place_order.assert_awaited_once()
     sell_call = mock_ib.place_order.await_args
     assert sell_call.kwargs["side"] == "SELL"
@@ -701,9 +702,10 @@ async def test_review_reduce_sells_half(manager, mock_db, mock_ib):
         filled_at=_dt.datetime.now(_dt.UTC),
     )
 
-    result = await manager.execute_review(review, pos)
+    status, qty, pnl = await manager.execute_review(review, pos)
 
-    assert result == "success"
+    assert status == "success"
+    assert qty == 2  # half of 4
     sell_call = mock_ib.place_order.await_args
     assert sell_call.kwargs["quantity"] == 2  # half of 4
     assert sell_call.kwargs["order_type"] == "MKT"
@@ -726,9 +728,10 @@ async def test_review_reduce_qty1_closes_entirely(manager, mock_db, mock_ib):
         filled_at=_dt.datetime.now(_dt.UTC),
     )
 
-    result = await manager.execute_review(review, pos)
+    status, qty, pnl = await manager.execute_review(review, pos)
 
-    assert result == "success"
+    assert status == "success"
+    assert qty == 1  # full close since qty was 1
     mock_db.close_position.assert_awaited_once()
     close_args = mock_db.close_position.await_args[0]
     assert close_args[1] == CloseReason.REVIEW_REDUCE.value
@@ -760,9 +763,10 @@ async def test_review_add_amzn(manager, mock_db, mock_ib):
         filled_at=_dt.datetime.now(_dt.UTC),
     )
 
-    result = await manager.execute_review(review, pos)
+    status, qty, pnl = await manager.execute_review(review, pos)
 
-    assert result == "success"
+    assert status == "success"
+    assert qty == 0  # add returns 0 for qty_sold
 
     # Should BUY with LMT at ask
     buy_call = mock_ib.place_order.await_args
@@ -788,9 +792,10 @@ async def test_review_add_allocation_blocked(manager, mock_db, mock_ib):
     # Already at $8000 exposure, new $15000 → $23000 > $20000 limit
     mock_db.get_total_options_exposure.return_value = Decimal("8000")
 
-    result = await manager.execute_review(review, pos)
+    status, qty, pnl = await manager.execute_review(review, pos)
 
-    assert result == "failed"
+    assert status == "failed"
+    assert qty == 0
     mock_ib.place_order.assert_not_awaited()
     mock_db.insert_position.assert_not_awaited()
 
@@ -811,9 +816,10 @@ async def test_review_add_fallback_sizing(manager, mock_db, mock_ib):
         filled_at=_dt.datetime.now(_dt.UTC),
     )
 
-    result = await manager.execute_review(review, pos)
+    status, qty, pnl = await manager.execute_review(review, pos)
 
-    assert result == "success"
+    assert status == "success"
+    assert qty == 0  # add returns 0 for qty_sold
     # 2% of $200k equity = $4000, at ask ~$5.25 → $525/contract → 7 contracts
     buy_call = mock_ib.place_order.await_args
     assert buy_call.kwargs["quantity"] == 7  # floor(4000 / (5.25 * 100))
@@ -828,9 +834,10 @@ async def test_review_add_zero_quote(manager, mock_db, mock_ib):
     mock_db.get_recommendation.return_value = {"id": 5, "position_size_usd": Decimal("3000")}
     mock_ib.get_option_quote.return_value = _make_quote(Decimal("0"))
 
-    result = await manager.execute_review(review, pos)
+    status, qty, pnl = await manager.execute_review(review, pos)
 
-    assert result == "failed"
+    assert status == "failed"
+    assert qty == 0
     mock_ib.place_order.assert_not_awaited()
 
 
@@ -852,9 +859,10 @@ async def test_review_add_pending_fill(mock_db, mock_ib, config):
         pending=True,
     )
 
-    result = await mgr.execute_review(review, pos)
+    status, qty, pnl = await mgr.execute_review(review, pos)
 
-    assert result == "success"
+    assert status == "success"
+    assert qty == 0  # add returns 0 for qty_sold
     # Pending → no position inserted (sync will pick it up)
     mock_db.insert_position.assert_not_awaited()
     # Discord still notified
@@ -874,9 +882,10 @@ async def test_review_hold_is_noop(manager, mock_db, mock_ib):
     pos = _make_pos_obj()
     review = {"recommended_action": "hold"}
 
-    result = await manager.execute_review(review, pos)
+    status, qty, pnl = await manager.execute_review(review, pos)
 
-    assert result == "skipped"
+    assert status == "skipped"
+    assert qty == 0
     mock_ib.place_order.assert_not_awaited()
     mock_db.close_position.assert_not_awaited()
 
@@ -890,9 +899,10 @@ async def test_review_roll_sends_warning(mock_db, mock_ib, config):
     pos = _make_pos_obj()
     review = {"recommended_action": "roll"}
 
-    result = await mgr.execute_review(review, pos)
+    status, qty, pnl = await mgr.execute_review(review, pos)
 
-    assert result == "skipped"
+    assert status == "skipped"
+    assert qty == 0
     mock_ib.place_order.assert_not_awaited()
     notifier.send.assert_awaited_once()
     assert "roll" in notifier.send.await_args[0][0].lower()
@@ -904,9 +914,10 @@ async def test_review_skips_closed_position(manager, mock_db, mock_ib):
     pos = _make_pos_obj(status="closed")
     review = {"recommended_action": "close"}
 
-    result = await manager.execute_review(review, pos)
+    status, qty, pnl = await manager.execute_review(review, pos)
 
-    assert result == "skipped"
+    assert status == "skipped"
+    assert qty == 0
     mock_ib.place_order.assert_not_awaited()
 
 
@@ -916,7 +927,8 @@ async def test_review_unknown_action(manager, mock_db, mock_ib):
     pos = _make_pos_obj()
     review = {"recommended_action": "yolo_all_in"}
 
-    result = await manager.execute_review(review, pos)
+    status, qty, pnl = await manager.execute_review(review, pos)
 
-    assert result == "skipped"
+    assert status == "skipped"
+    assert qty == 0
     mock_ib.place_order.assert_not_awaited()

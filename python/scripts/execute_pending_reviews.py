@@ -93,9 +93,11 @@ async def main() -> None:
                 "reasoning": review_row.get("reasoning"),
             }
 
-            exec_status = await manager.execute_review(review_data, pos)
-            await db.update_review_execution(review_id, exec_status)
-            logger.info("Review #%d executed: %s", review_id, exec_status)
+            exec_status, exec_qty, exec_pnl = await manager.execute_review(review_data, pos)
+            await db.update_review_execution(
+                review_id, exec_status, exec_qty or None, exec_pnl or None,
+            )
+            logger.info("Review #%d executed: %s (qty=%d, pnl=%s)", review_id, exec_status, exec_qty, exec_pnl)
 
         except Exception:
             logger.exception("Failed to execute review #%d", review_id)

@@ -336,8 +336,8 @@ class PositionManager:
         if action is not None:
             await self._execute_action(pos, action)
 
-    async def _execute_action(self, pos: OptionsPosition, action: StopAction) -> None:
-        """Execute a close action on a position."""
+    async def _execute_action(self, pos: OptionsPosition, action: StopAction) -> Decimal:
+        """Execute a close action on a position. Returns realized P&L."""
         contract = ContractSpec(
             ticker=pos.ticker,
             right=pos.right,
@@ -364,7 +364,7 @@ class PositionManager:
                     "Position will reconcile on next sync cycle.",
                     pos.ticker,
                 )
-                return
+                return Decimal("0")
 
             realized = (fill.avg_fill_price - pos.avg_fill_price) * qty * 100
 
@@ -400,54 +400,59 @@ class PositionManager:
                     f"— {action.reason.value} (${realized})"
                 )
 
+            return realized
+
         except Exception:
             logger.exception("Failed to execute %s on %s", action.reason.value, pos.ticker)
             raise
 
-    async def execute_review(self, review: dict, pos: OptionsPosition) -> str:
-        """Execute a position review action. Returns status string."""
+    async def execute_review(self, review: dict, pos: OptionsPosition) -> tuple[str, int, Decimal]:
+        """Execute a position review action. Returns (status, quantity_sold, realized_pnl)."""
+        zero = Decimal("0")
         if pos.status != "open":
             logger.info("Skipping review execution for %s — position not open", pos.ticker)
-            return "skipped"
+            return ("skipped", 0, zero)
 
         action_name = review.get("recommended_action", "hold")
 
         if action_name == "hold":
-            return "skipped"
+            return ("skipped", 0, zero)
 
         if action_name == "roll":
             msg = f"Review for {pos.ticker} recommends **roll** — not yet implemented, skipping"
             logger.warning(msg)
             if self.notifier:
                 await self.notifier.send(msg)
-            return "skipped"
+            return ("skipped", 0, zero)
 
         if action_name == "close":
             action = StopAction(close_all=True, reason=CloseReason.REVIEW_CLOSE)
             try:
-                await self._execute_action(pos, action)
-                return "success"
+                realized = await self._execute_action(pos, action)
+                return ("success", pos.quantity, realized)
             except Exception:
-                return "failed"
+                return ("failed", 0, zero)
 
         if action_name == "reduce":
             if pos.quantity <= 1:
                 # Can't sell half of 1 — close entirely
+                qty = pos.quantity
                 action = StopAction(close_all=True, reason=CloseReason.REVIEW_REDUCE)
             else:
-                half = pos.quantity // 2
-                action = StopAction(close_all=False, quantity=half, reason=CloseReason.REVIEW_REDUCE)
+                qty = pos.quantity // 2
+                action = StopAction(close_all=False, quantity=qty, reason=CloseReason.REVIEW_REDUCE)
             try:
-                await self._execute_action(pos, action)
-                return "success"
+                realized = await self._execute_action(pos, action)
+                return ("success", qty, realized)
             except Exception:
-                return "failed"
+                return ("failed", 0, zero)
 
         if action_name == "add":
-            return await self._execute_review_add(pos)
+            result = await self._execute_review_add(pos)
+            return (result, 0, zero)
 
         logger.warning("Unknown review action '%s' for %s — skipping", action_name, pos.ticker)
-        return "skipped"
+        return ("skipped", 0, zero)
 
     async def _execute_review_add(self, pos: OptionsPosition) -> str:
         """Execute an 'add' review action — buy more of the same contract."""
