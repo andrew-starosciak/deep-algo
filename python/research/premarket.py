@@ -47,9 +47,11 @@ async def snapshot(ticker: str | None = None) -> str:
                         prev_close = hist["Close"].iloc[-2]  # Previous day close
                         current = hist["Close"].iloc[-1]      # Most recent (could be yesterday if before open)
 
-                        # Try to get real-time quote for current futures price
-                        info = fut.info
-                        current_price = info.get("regularMarketPrice", current)
+                        # Use fast_info (chart API, no crumb needed) for latest price
+                        try:
+                            current_price = fut.fast_info.last_price
+                        except Exception:
+                            current_price = current
 
                         change = current_price - prev_close
                         change_pct = (change / prev_close) * 100
@@ -75,13 +77,11 @@ async def snapshot(ticker: str | None = None) -> str:
                     if not hist.empty:
                         prev_close = hist["Close"].iloc[-1]
 
-                        # Try to get pre-market price
-                        info = stock.info
-                        premarket_price = info.get("preMarketPrice")
-                        regular_price = info.get("regularMarketPrice")
-
-                        # Use whichever is available
-                        current_price = premarket_price or regular_price or prev_close
+                        # Use fast_info (chart API, no crumb needed) for latest price
+                        try:
+                            current_price = stock.fast_info.last_price
+                        except Exception:
+                            current_price = prev_close
 
                         change = current_price - prev_close
                         change_pct = (change / prev_close) * 100
@@ -92,7 +92,7 @@ async def snapshot(ticker: str | None = None) -> str:
                             "prev_close": prev_close,
                             "change": change,
                             "change_pct": change_pct,
-                            "is_premarket": premarket_price is not None,
+                            "is_premarket": False,
                         }
                 except Exception as e:
                     logger.warning("Failed to fetch pre-market for %s: %s", ticker, e)
@@ -194,9 +194,11 @@ async def gap_analysis(ticker: str) -> dict[str, float | bool]:
 
             prev_close = hist["Close"].iloc[-1]
 
-            # Try to get pre-market or current price
-            info = stock.info
-            current = info.get("preMarketPrice") or info.get("regularMarketPrice") or prev_close
+            # Use fast_info (chart API, no crumb needed) for latest price
+            try:
+                current = stock.fast_info.last_price
+            except Exception:
+                current = prev_close
 
             gap_pct = ((current - prev_close) / prev_close) * 100
 

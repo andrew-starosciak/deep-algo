@@ -236,8 +236,11 @@ async def compute_regime(
         # 1. VIX
         try:
             vix = yf.Ticker("^VIX")
-            vix_info = vix.info
-            data["vix_level"] = vix_info.get("regularMarketPrice", 0.0)
+            # Use fast_info (chart API, no crumb needed) instead of .info
+            try:
+                data["vix_level"] = vix.fast_info.last_price
+            except Exception:
+                data["vix_level"] = 20.0
 
             # VIX mean-reversion proxy: compare current VIX to its 20-day average.
             # Spot VIX significantly above average = acute fear spike.
@@ -256,14 +259,14 @@ async def compute_regime(
             data["vix_1m"] = None
             data["vix_3m"] = None
 
-        # 2. Pre-market breadth
+        # 2. Pre-market breadth (use fast_info — chart API, no crumb needed)
         breadth_changes = []
         for ticker in tickers[:10]:  # Cap at 10 to limit API calls
             try:
                 stock = yf.Ticker(ticker)
-                info = stock.info
-                prev_close = info.get("regularMarketPreviousClose")
-                current = info.get("preMarketPrice") or info.get("regularMarketPrice")
+                fi = stock.fast_info
+                prev_close = fi.previous_close
+                current = fi.last_price
                 if prev_close and current and prev_close > 0:
                     change_pct = ((current - prev_close) / prev_close) * 100
                     breadth_changes.append(change_pct)
@@ -271,13 +274,13 @@ async def compute_regime(
                 logger.debug("Breadth fetch failed for %s: %s", ticker, e)
         data["breadth_changes"] = breadth_changes
 
-        # 3. Futures (ES, NQ) — level + velocity
+        # 3. Futures (ES, NQ) — level + velocity (use fast_info, no crumb)
         for symbol in ("ES=F", "NQ=F"):
             try:
                 fut = yf.Ticker(symbol)
-                info = fut.info
-                prev_close = info.get("regularMarketPreviousClose", 0)
-                current = info.get("regularMarketPrice", 0)
+                fi = fut.fast_info
+                prev_close = fi.previous_close
+                current = fi.last_price
                 if prev_close and prev_close > 0:
                     data[f"{symbol}_change"] = ((current - prev_close) / prev_close) * 100
                 else:
@@ -304,14 +307,14 @@ async def compute_regime(
                 data[f"{symbol}_change"] = 0.0
                 data[f"{symbol}_velocity"] = 0.0
 
-        # 4. Global equities
+        # 4. Global equities (use fast_info, no crumb)
         global_changes = {}
         for etf in GLOBAL_ETFS:
             try:
                 g = yf.Ticker(etf)
-                info = g.info
-                prev = info.get("regularMarketPreviousClose", 0)
-                curr = info.get("regularMarketPrice", 0)
+                fi = g.fast_info
+                prev = fi.previous_close
+                curr = fi.last_price
                 if prev and prev > 0:
                     global_changes[etf] = ((curr - prev) / prev) * 100
             except Exception as e:
