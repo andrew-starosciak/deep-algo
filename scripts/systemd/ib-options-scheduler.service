@@ -1,0 +1,17 @@
+[Unit]
+Description=OpenClaw Workflow Scheduler
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/python
+EnvironmentFile=/home/ubuntu/.env
+ExecStart=/home/ubuntu/venv/bin/python -m openclaw --db-url ${DATABASE_URL} scheduler --mode paper --auto-approve
+Restart=always
+RestartSec=10
+StandardOutput=append:/home/ubuntu/logs/scheduler.log
+StandardError=append:/home/ubuntu/logs/scheduler.log
+
+[Install]
+WantedBy=multi-user.target

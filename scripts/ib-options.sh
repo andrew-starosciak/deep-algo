@@ -9,7 +9,8 @@
 #   ./scripts/ib-options.sh <command>
 #
 # EC2 Commands:
-#   deploy [--spot]          Provision EC2 + Postgres + Python + IB Gateway
+#   deploy [--spot]          Provision new EC2 + Postgres + Python + IB Gateway
+#   bootstrap --host --key   Install onto existing EC2 instance
 #   redeploy                 Sync code + migrate + pip install + restart
 #   sync                     Upload Python code only
 #   teardown                 Terminate EC2 + cleanup AWS
@@ -255,6 +256,213 @@ SQL
     echo -e "    ./scripts/ib-options.sh setup-cron"
     echo -e "    ./scripts/ib-options.sh start scheduler"
     echo -e "    ./scripts/ib-options.sh ssh"
+    echo ""
+}
+
+# =============================================================================
+# EC2: bootstrap (deploy onto existing instance)
+# =============================================================================
+
+cmd_bootstrap() {
+    local host="" key_path="" ssh_user="ubuntu"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --host) host="$2"; shift 2 ;;
+            --key)  key_path="$2"; shift 2 ;;
+            --user) ssh_user="$2"; shift 2 ;;
+            *) error "Unknown option: $1"; exit 1 ;;
+        esac
+    done
+
+    if [[ -z "$host" || -z "$key_path" ]]; then
+        error "Usage: ib-options.sh bootstrap --host <IP> --key <path/to/key.pem>"
+        exit 1
+    fi
+
+    key_path="$(realpath "$key_path")"
+    if [[ ! -f "$key_path" ]]; then
+        error "SSH key not found: $key_path"
+        exit 1
+    fi
+
+    if [[ -f "$STATE_FILE" ]]; then
+        warn "Existing deployment state found."
+        load_state
+        info "Current: $PUBLIC_IP (${INSTANCE_MARKET:-unknown})"
+        if [[ -t 0 ]]; then
+            read -p "Overwrite with $host? (yes/no): " confirm
+            [[ "$confirm" == "yes" ]] || { info "Aborted."; exit 0; }
+        else
+            warn "No TTY — overwriting existing state."
+        fi
+    fi
+
+    echo -e "${CYAN}+==================================================================+${NC}"
+    echo -e "${CYAN}|${NC}        ${WHITE}IB Options — Bootstrap onto ${host}${NC}"
+    echo -e "${CYAN}+==================================================================+${NC}"
+    echo ""
+    echo -e "  ${DIM}Host:${NC}        $host"
+    echo -e "  ${DIM}SSH Key:${NC}     $key_path"
+    echo -e "  ${DIM}SSH User:${NC}    $ssh_user"
+    echo ""
+
+    # Link SSH key to expected location
+    ln -sf "$key_path" "$KEY_FILE"
+
+    # Write state
+    PUBLIC_IP="$host"
+    INSTANCE_ID="external"
+    KEY_NAME="external"
+    SECURITY_GROUP_ID="external"
+    ALLOCATION_ID=""
+    INSTANCE_MARKET="external"
+    SSH_USER="$ssh_user"
+    save_state
+
+    # Test connectivity
+    info "Testing SSH connection..."
+    if ! remote_ssh "echo 'SSH OK'" 2>/dev/null; then
+        error "Cannot SSH to $host — check host, key, and security group."
+        rm -f "$STATE_FILE"
+        exit 1
+    fi
+    info "SSH connected."
+
+    # Install system dependencies (idempotent)
+    info "Installing system dependencies..."
+    remote_ssh "bash -s" <<DEPS
+set -uo pipefail
+sudo apt-get update -y 2>&1 | tail -3 || echo '  (apt-get update had warnings — continuing)'
+
+# PostgreSQL
+if ! command -v psql &>/dev/null; then
+    echo '  Installing PostgreSQL...'
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql postgresql-contrib >/dev/null 2>&1
+else
+    echo '  PostgreSQL: already installed'
+fi
+
+# Python — prefer ${PYTHON_VERSION}, fall back to system python3
+if command -v python${PYTHON_VERSION} &>/dev/null; then
+    echo "  Python ${PYTHON_VERSION}: already installed"
+elif apt-cache show python${PYTHON_VERSION} &>/dev/null 2>&1; then
+    echo "  Installing Python ${PYTHON_VERSION}..."
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        python${PYTHON_VERSION} python${PYTHON_VERSION}-venv python3-pip >/dev/null 2>&1
+else
+    echo "  Python ${PYTHON_VERSION} not in repos — installing system python3 tools"
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        python3-venv python3-pip >/dev/null 2>&1
+fi
+
+# Build tools
+echo '  Installing build dependencies...'
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    git curl build-essential libpq-dev >/dev/null 2>&1
+
+# Docker
+if ! command -v docker &>/dev/null; then
+    echo '  Installing Docker...'
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io >/dev/null 2>&1
+    sudo usermod -aG docker ${ssh_user}
+else
+    echo '  Docker: already installed'
+fi
+
+echo '  System dependencies ready.'
+DEPS
+
+    # PostgreSQL setup (idempotent)
+    info "Setting up PostgreSQL database..."
+    remote_ssh "bash -s" <<'DBSETUP'
+set -euo pipefail
+sudo systemctl enable postgresql >/dev/null 2>&1
+sudo systemctl start postgresql
+
+# Create user (idempotent)
+if sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='algo'" | grep -q 1; then
+    echo '  User algo: exists'
+else
+    sudo -u postgres psql -c "CREATE USER algo WITH PASSWORD 'algo_trade_local'"
+    echo '  User algo: created'
+fi
+
+# Create database (idempotent)
+if sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='algo_trade'" | grep -q 1; then
+    echo '  Database algo_trade: exists'
+else
+    sudo -u postgres createdb -O algo algo_trade
+    echo '  Database algo_trade: created'
+fi
+
+sudo -u postgres psql -d algo_trade -c "GRANT ALL ON SCHEMA public TO algo" >/dev/null 2>&1
+echo '  Grants applied.'
+DBSETUP
+
+    # Python virtualenv
+    info "Setting up Python environment..."
+    remote_ssh "
+        if [[ ! -d ~/venv ]]; then
+            if command -v python${PYTHON_VERSION} &>/dev/null; then
+                python${PYTHON_VERSION} -m venv ~/venv
+            else
+                python3 -m venv ~/venv
+            fi
+            echo '  Created virtualenv'
+        else
+            echo '  Virtualenv exists'
+        fi
+        source ~/venv/bin/activate
+        pip install --upgrade pip wheel setuptools -q
+    " 2>&1 | tail -5
+
+    # Upload Python code
+    info "Uploading Python code..."
+    cmd_sync
+
+    # Install Python dependencies
+    info "Installing Python dependencies..."
+    remote_ssh "
+        source ~/venv/bin/activate
+        cd ~/python
+        pip install -e . 2>&1 | tail -10
+    "
+
+    # Upload and configure .env
+    info "Uploading .env..."
+    remote_scp "$PROJECT_ROOT/.env" "$SSH_USER@$PUBLIC_IP:~/.env"
+    remote_ssh "chmod 600 ~/.env"
+    remote_ssh "sed -i '/^DATABASE_URL=/d' ~/.env && echo 'DATABASE_URL=${REMOTE_DATABASE_URL}' >> ~/.env"
+
+    # Systemd service units
+    info "Installing systemd services..."
+    remote_scp "$SCRIPT_DIR/systemd/ib-options-scheduler.service" "$SSH_USER@$PUBLIC_IP:/tmp/"
+    remote_scp "$SCRIPT_DIR/systemd/ib-options-manager.service" "$SSH_USER@$PUBLIC_IP:/tmp/"
+    remote_ssh "
+        sudo cp /tmp/ib-options-scheduler.service /etc/systemd/system/
+        sudo cp /tmp/ib-options-manager.service /etc/systemd/system/
+        sudo systemctl daemon-reload
+        sudo systemctl enable ib-options-scheduler ib-options-manager 2>/dev/null
+    "
+
+    # Migrations
+    sync_and_migrate
+    remote_ssh "mkdir -p ~/logs"
+
+    echo ""
+    echo -e "${GREEN}+==================================================================+${NC}"
+    echo -e "${GREEN}|${NC}        ${WHITE}Bootstrap complete!${NC}"
+    echo -e "${GREEN}+==================================================================+${NC}"
+    echo ""
+    echo -e "  ${DIM}All commands now target ${host}:${NC}"
+    echo ""
+    echo -e "    ./scripts/ib-options.sh start gateway     ${DIM}# Start IB Gateway${NC}"
+    echo -e "    ./scripts/ib-options.sh start scheduler   ${DIM}# Start scheduler${NC}"
+    echo -e "    ./scripts/ib-options.sh setup-cron        ${DIM}# Install cron jobs${NC}"
+    echo -e "    ./scripts/ib-options.sh status            ${DIM}# Check health${NC}"
+    echo -e "    ./scripts/ib-options.sh redeploy          ${DIM}# Update code${NC}"
+    echo -e "    ./scripts/ib-options.sh ssh               ${DIM}# SSH in${NC}"
     echo ""
 }
 
@@ -580,13 +788,17 @@ cmd_setup_dashboard() {
         fi
     "
 
-    info "Opening port 80..."
-    aws ec2 authorize-security-group-ingress \
-        --group-id "$SECURITY_GROUP_ID" \
-        --protocol tcp \
-        --port 80 \
-        --cidr 0.0.0.0/0 \
-        --region "$REGION" 2>/dev/null || info "Port 80 already open"
+    if [[ "${INSTANCE_MARKET:-}" == "external" ]]; then
+        warn "External instance — ensure port 80 is open in your security group."
+    else
+        info "Opening port 80..."
+        aws ec2 authorize-security-group-ingress \
+            --group-id "$SECURITY_GROUP_ID" \
+            --protocol tcp \
+            --port 80 \
+            --cidr 0.0.0.0/0 \
+            --region "$REGION" 2>/dev/null || info "Port 80 already open"
+    fi
 
     echo ""
     info "Dashboard ready. Next: ./scripts/ib-options.sh deploy-dashboard"
@@ -653,7 +865,11 @@ cmd_status() {
     echo -e "${CYAN}|${NC}        ${WHITE}IB Options — Status${NC}  (${DIM}${PUBLIC_IP}${NC})"
     echo -e "${CYAN}+==================================================================+${NC}"
     echo ""
-    echo -e "  ${DIM}Instance:${NC}    $PUBLIC_IP ($INSTANCE_ID)"
+    if [[ "${INSTANCE_MARKET:-}" == "external" ]]; then
+        echo -e "  ${DIM}Instance:${NC}    $PUBLIC_IP (external)"
+    else
+        echo -e "  ${DIM}Instance:${NC}    $PUBLIC_IP ($INSTANCE_ID)"
+    fi
     echo -e "  ${DIM}Region:${NC}      $REGION"
     echo ""
 
@@ -739,6 +955,22 @@ cmd_teardown() {
     fi
 
     load_state
+
+    if [[ "${INSTANCE_MARKET:-}" == "external" ]]; then
+        warn "This is an external instance — not provisioned by this script."
+        warn "EC2 termination and AWS resource cleanup skipped."
+        echo ""
+        read -p "Stop services and remove local state? (yes/no): " confirm
+        if [[ "$confirm" == "yes" ]]; then
+            _ec2_service_action stop all 2>/dev/null || true
+            rm -f "$STATE_FILE"
+            rm -f "$KEY_FILE"
+            info "Local state removed. Instance $PUBLIC_IP left running."
+        else
+            info "Aborted."
+        fi
+        exit 0
+    fi
 
     echo -e "${RED}+==================================================================+${NC}"
     echo -e "${RED}|${NC}        ${WHITE}WARNING: Tearing Down IB Options Trading System${NC}"
@@ -1131,6 +1363,7 @@ _local_logs() {
 
 case "${1:-}" in
     deploy)         shift; cmd_deploy "$@" ;;
+    bootstrap)      shift; cmd_bootstrap "$@" ;;
     redeploy)       cmd_redeploy ;;
     sync)           cmd_sync ;;
     teardown)       cmd_teardown ;;
@@ -1151,7 +1384,8 @@ case "${1:-}" in
         echo "Usage: $0 <command>"
         echo ""
         echo "EC2 Commands:"
-        echo "  deploy [--spot]          Provision EC2 + Postgres + Python + IB Gateway"
+        echo "  deploy [--spot]          Provision new EC2 + Postgres + Python + IB Gateway"
+        echo "  bootstrap --host --key   Install onto existing EC2 instance"
         echo "  redeploy                 Sync code + migrate + pip install + restart"
         echo "  sync                     Upload Python code only"
         echo "  teardown                 Terminate EC2 + cleanup AWS"
