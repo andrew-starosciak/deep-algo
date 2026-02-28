@@ -121,6 +121,11 @@ pub struct ClobTimingArgs {
     /// Allows partial fills — better when book liquidity is thin.
     #[arg(long)]
     pub use_fak: bool,
+
+    /// Require all displaced coins in a window to agree on direction.
+    /// Solo coins are always allowed. Disagreement = skip minority.
+    #[arg(long)]
+    pub require_agreement: bool,
 }
 
 impl ClobTimingArgs {
@@ -223,6 +228,7 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
         gamma_rate_limit: 30,
         signal_buffer_size: 100,
         excluded_hours_utc: excluded_hours,
+        require_agreement: args.require_agreement,
     };
 
     // Build executor config
@@ -278,9 +284,7 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
         ExecutionMode::Live => {
             let mut live_config = LiveExecutorConfig::mainnet();
             live_config.hard_limits = HardLimits::micro_testing();
-            // micro_testing sets max_daily_volume=$100 which caps us at ~10 fills/day.
-            // For 24h sessions with 4 coins, allow up to $2000 daily volume.
-            live_config.hard_limits.max_daily_volume = dec!(2000);
+            live_config.hard_limits.max_daily_volume = Decimal::MAX;
             // 15-min crypto markets have feesEnabled=true with 10% taker fee.
             // neg_risk is false for these markets (standard CTF exchange).
             live_config.clob_config.taker_fee_bps = 1000;

@@ -84,6 +84,9 @@ pub struct ClobTimingConfig {
     pub signal_buffer_size: usize,
     /// Hours (0-23 UTC) to skip signal generation entirely.
     pub excluded_hours_utc: Vec<u8>,
+    /// When true, skip trades where displaced coins disagree on direction.
+    /// Solo coins (only 1 displaced) are always allowed.
+    pub require_agreement: bool,
 }
 
 impl Default for ClobTimingConfig {
@@ -99,6 +102,7 @@ impl Default for ClobTimingConfig {
             gamma_rate_limit: 30,
             signal_buffer_size: 100,
             excluded_hours_utc: vec![4, 9, 21, 22, 23],
+            require_agreement: false,
         }
     }
 }
@@ -137,6 +141,8 @@ struct CoinWindowState {
     down_token_id: String,
     /// Whether a signal has been emitted this window for this coin.
     signal_emitted: bool,
+    /// Direction of the emitted signal (for cross-coin agreement gating).
+    emitted_direction: Option<Direction>,
     /// Price history: (timestamp_ms, up_price).
     price_history: Vec<(i64, Decimal)>,
 }
@@ -399,6 +405,7 @@ impl ClobTimingRunner {
                 up_token_id: up_token.token_id.clone(),
                 down_token_id: down_token.token_id.clone(),
                 signal_emitted: false,
+                emitted_direction: None,
                 price_history: Vec::new(),
             });
         }
@@ -532,7 +539,18 @@ impl ClobTimingRunner {
             HashMap::new()
         };
 
-        for state in coin_states.iter_mut() {
+        // ── Pass 1: update prices and collect candidates ──
+        struct CoinCandidate {
+            index: usize,
+            direction: Direction,
+            signal: DirectionalSignal,
+            displacement: Decimal,
+            source: &'static str,
+        }
+
+        let mut candidates: Vec<CoinCandidate> = Vec::new();
+
+        for (idx, state) in coin_states.iter_mut().enumerate() {
             let key = state.coin.slug_prefix().to_string();
 
             // Prefer WebSocket, fall back to Gamma
@@ -588,10 +606,8 @@ impl ClobTimingRunner {
 
             // Determine direction
             let (direction, entry_price, entry_token_id) = if up_price > midpoint {
-                // Market leans Up — buy Up token
                 (Direction::Up, up_price, state.up_token_id.clone())
             } else {
-                // Market leans Down — buy Down token
                 (Direction::Down, down_price, state.down_token_id.clone())
             };
 
@@ -630,42 +646,142 @@ impl ClobTimingRunner {
                 direction,
                 entry_token_id,
                 entry_price,
-                spot_price: 0.0, // Not applicable (no Binance feed)
-                reference_price: 0.50, // Midpoint
-                delta_pct: displacement_f64, // Use displacement as delta
-                confidence: win_probability, // High confidence from calibrated model
+                spot_price: 0.0,
+                reference_price: 0.50,
+                delta_pct: displacement_f64,
+                confidence: win_probability,
                 win_probability,
                 estimated_edge,
-                time_remaining_secs: 0, // Not used by executor for sizing
+                time_remaining_secs: 0,
                 timestamp,
             };
 
+            candidates.push(CoinCandidate {
+                index: idx,
+                direction,
+                signal,
+                displacement,
+                source,
+            });
+        }
+
+        // ── Pass 2: agreement filter + emit ──
+        let survivors: Vec<CoinCandidate> = if self.config.require_agreement && !candidates.is_empty() {
+            // Collect all active directions: new candidates + already-emitted coins
+            let mut has_up = false;
+            let mut has_down = false;
+
+            // Already-emitted directions this window
+            for state in coin_states.iter() {
+                match state.emitted_direction {
+                    Some(Direction::Up) => has_up = true,
+                    Some(Direction::Down) => has_down = true,
+                    None => {}
+                }
+            }
+
+            // Candidate directions
+            for c in &candidates {
+                match c.direction {
+                    Direction::Up => has_up = true,
+                    Direction::Down => has_down = true,
+                }
+            }
+
+            if has_up && has_down {
+                // Disagreement — count directions among candidates only to pick majority
+                let up_count = candidates.iter().filter(|c| c.direction == Direction::Up).count();
+                let down_count = candidates.iter().filter(|c| c.direction == Direction::Down).count();
+
+                // If any already-emitted direction exists, that direction is "locked in"
+                let locked_direction = coin_states.iter().find_map(|s| s.emitted_direction);
+
+                let kept: Vec<CoinCandidate> = if let Some(locked) = locked_direction {
+                    // Keep only candidates matching the already-emitted direction
+                    let skipped: Vec<&CoinCandidate> = candidates.iter()
+                        .filter(|c| c.direction != locked)
+                        .collect();
+                    for c in &skipped {
+                        info!(
+                            coin = c.signal.coin,
+                            direction = %c.direction,
+                            locked_direction = %locked,
+                            "AGREEMENT FILTER: skipping — disagrees with already-emitted direction"
+                        );
+                    }
+                    candidates.into_iter().filter(|c| c.direction == locked).collect()
+                } else if up_count == down_count {
+                    // Tied — skip all
+                    for c in &candidates {
+                        info!(
+                            coin = c.signal.coin,
+                            direction = %c.direction,
+                            "AGREEMENT FILTER: skipping — tied directions, no consensus"
+                        );
+                    }
+                    Vec::new()
+                } else {
+                    // Keep majority direction
+                    let majority = if up_count > down_count {
+                        Direction::Up
+                    } else {
+                        Direction::Down
+                    };
+                    let skipped: Vec<&CoinCandidate> = candidates.iter()
+                        .filter(|c| c.direction != majority)
+                        .collect();
+                    for c in &skipped {
+                        info!(
+                            coin = c.signal.coin,
+                            direction = %c.direction,
+                            majority_direction = %majority,
+                            "AGREEMENT FILTER: skipping — minority direction"
+                        );
+                    }
+                    candidates.into_iter().filter(|c| c.direction == majority).collect()
+                };
+
+                kept
+            } else {
+                // All agree (or solo coin) — pass through
+                candidates
+            }
+        } else {
+            // Agreement filter disabled — pass through all candidates
+            candidates
+        };
+
+        // Emit surviving candidates
+        for candidate in survivors {
+            let state = &mut coin_states[candidate.index];
             let duration_label = self.config.market_duration.slug_label();
+
             info!(
-                coin = signal.coin,
+                coin = candidate.signal.coin,
                 duration = duration_label,
-                direction = %signal.direction,
-                displacement = %displacement,
-                win_prob = format!("{:.3}", win_probability),
-                edge = format!("{:.4}", estimated_edge),
-                entry_price = %entry_price,
-                price_source = source,
+                direction = %candidate.signal.direction,
+                displacement = %candidate.displacement,
+                win_prob = format!("{:.3}", candidate.signal.win_probability),
+                edge = format!("{:.4}", candidate.signal.estimated_edge),
+                entry_price = %candidate.signal.entry_price,
+                price_source = candidate.source,
                 "CLOB TIMING SIGNAL ({})", duration_label
             );
 
             state.signal_emitted = true;
+            state.emitted_direction = Some(candidate.direction);
 
             {
                 let mut stats = self.stats.write().await;
                 stats.signals_emitted += 1;
                 *stats
                     .signals_by_coin
-                    .entry(signal.coin.clone())
+                    .entry(candidate.signal.coin.clone())
                     .or_insert(0) += 1;
-                stats.last_signal_at = Some(signal.timestamp);
+                stats.last_signal_at = Some(candidate.signal.timestamp);
             }
 
-            if self.signal_tx.send(signal).await.is_err() {
+            if self.signal_tx.send(candidate.signal).await.is_err() {
                 warn!("Signal channel closed");
                 return Err(ClobTimingRunnerError::Stopped);
             }
@@ -731,6 +847,7 @@ mod tests {
         assert_eq!(config.max_entry_price, dec!(0.85));
         assert_eq!(config.poll_interval_secs, 5);
         assert_eq!(config.excluded_hours_utc, vec![4, 9, 21, 22, 23]);
+        assert!(!config.require_agreement);
     }
 
     #[test]
@@ -911,6 +1028,7 @@ mod tests {
             up_token_id: "up-123".to_string(),
             down_token_id: "down-456".to_string(),
             signal_emitted: false,
+            emitted_direction: None,
             price_history: Vec::new(),
         };
 
