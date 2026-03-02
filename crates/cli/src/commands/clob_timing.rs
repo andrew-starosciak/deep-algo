@@ -286,7 +286,7 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
         kelly_fraction: args.kelly_fraction,
         fixed_bet_size: args.fixed_bet_size(),
         min_bet_size: dec!(5),
-        max_bet_size: dec!(10),
+        max_bet_size: dec!(50),
         min_edge: args.min_edge,
         max_position_per_window: Decimal::from_str(&format!("{:.2}", args.max_position))
             .unwrap_or(dec!(10)),
@@ -360,6 +360,7 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
         ExecutionMode::Live => {
             let mut live_config = LiveExecutorConfig::mainnet();
             live_config.hard_limits = HardLimits::micro_testing();
+            live_config.hard_limits.max_order_value = dec!(50);
             live_config.hard_limits.max_daily_volume = Decimal::MAX;
             // 15-min crypto markets have feesEnabled=true with 10% taker fee.
             // neg_risk is false for these markets (standard CTF exchange).
