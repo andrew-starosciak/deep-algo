@@ -116,6 +116,11 @@ pub struct DirectionalSignal {
 
     /// Signal generation timestamp.
     pub timestamp: DateTime<Utc>,
+
+    /// Market regime at signal time (e.g., "BULLISH", "BEARISH", "NEUTRAL").
+    /// Set by ClobTimingRunner when regime filter is active.
+    #[serde(default)]
+    pub regime: Option<String>,
 }
 
 /// Per-coin directional detector.
@@ -264,6 +269,7 @@ impl DirectionalDetector {
             estimated_edge,
             time_remaining_secs,
             timestamp,
+            regime: None,
         })
     }
 }

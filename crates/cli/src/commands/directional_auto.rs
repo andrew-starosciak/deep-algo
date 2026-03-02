@@ -253,6 +253,7 @@ pub async fn run(args: DirectionalAutoArgs) -> Result<()> {
             .unwrap_or(dec!(0.85)),
         market_duration: algo_trade_polymarket::models::MarketDuration::FifteenMin,
         use_fak_primary: false,
+        regime_bet_multipliers: std::collections::HashMap::new(),
     };
 
     // Create DataService when --signals or --raw-persist is enabled

@@ -14,7 +14,7 @@
 //! ```
 
 use algo_trade_polymarket::arbitrage::clob_timing_runner::{
-    ClobTimingConfig, ClobTimingRunner,
+    ClobTimingConfig, ClobTimingRunner, DirectionFilter, RegimeFilter,
 };
 use algo_trade_polymarket::arbitrage::directional_executor::{
     DirectionalExecutor, DirectionalExecutorConfig,
@@ -30,6 +30,7 @@ use clap::Args;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use sqlx::PgPool;
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -126,6 +127,35 @@ pub struct ClobTimingArgs {
     /// Solo coins are always allowed. Disagreement = skip minority.
     #[arg(long)]
     pub require_agreement: bool,
+
+    /// Direction filter: "both" (default), "down-only", or "up-only".
+    /// Analysis shows DOWN-only trades have 67.4% win rate vs 61.9% for UP.
+    #[arg(long, default_value = "both")]
+    pub direction_filter: String,
+
+    /// Regime filter based on recent window outcomes: "none" (default),
+    /// "non-bearish", "non-bullish", "bullish-only", "bearish-only".
+    /// "non-bearish" + "down-only" is the best combo: 73% win rate.
+    #[arg(long, default_value = "none")]
+    pub regime_filter: String,
+
+    /// Number of recent windows to consider for regime classification (default: 4).
+    #[arg(long, default_value = "4")]
+    pub regime_lookback: u32,
+
+    /// Bet size multiplier for BULLISH regime (default: 1.0).
+    /// e.g., 2.0 means 2x bet size when regime is bullish.
+    #[arg(long, default_value = "1.0")]
+    pub regime_mult_bullish: f64,
+
+    /// Bet size multiplier for NEUTRAL regime (default: 1.0).
+    #[arg(long, default_value = "1.0")]
+    pub regime_mult_neutral: f64,
+
+    /// Bet size multiplier for BEARISH regime (default: 1.0).
+    /// Set to 0 to skip bearish regime entirely (same as regime-filter).
+    #[arg(long, default_value = "1.0")]
+    pub regime_mult_bearish: f64,
 }
 
 impl ClobTimingArgs {
@@ -186,12 +216,26 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
     let observation_end = args.observation_end.unwrap_or(if is_5m { 150 } else { 300 });
     let min_displacement = args.min_displacement.unwrap_or(if is_5m { 0.05 } else { 0.15 });
 
-    // Connect to database if persistence is enabled
-    let db_pool = if args.persist {
+    // Parse filters early so we know if DB is needed
+    let direction_filter = DirectionFilter::from_str(&args.direction_filter)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let regime_filter = RegimeFilter::from_str(&args.regime_filter)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let needs_db = args.persist || regime_filter != RegimeFilter::None;
+
+    // Connect to database if persistence is enabled or regime filter needs it
+    let db_pool = if needs_db {
+        let db_reason = if args.persist && regime_filter != RegimeFilter::None {
+            "trade persistence + regime filter"
+        } else if args.persist {
+            "trade persistence"
+        } else {
+            "regime filter"
+        };
         let database_url = std::env::var("DATABASE_URL")
-            .map_err(|_| anyhow::anyhow!("DATABASE_URL env var required for --persist"))?;
+            .map_err(|_| anyhow::anyhow!("DATABASE_URL env var required for {}", db_reason))?;
         let pool = PgPool::connect(&database_url).await?;
-        info!("Database connected for trade persistence");
+        info!(reason = db_reason, "Database connected");
         Some(pool)
     } else {
         None
@@ -211,6 +255,9 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
         observation_end = observation_end,
         min_displacement = min_displacement,
         excluded_hours = ?excluded_hours,
+        direction_filter = %direction_filter,
+        regime_filter = %regime_filter,
+        regime_lookback = args.regime_lookback,
         "Starting CLOB timing strategy"
     );
 
@@ -229,6 +276,9 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
         signal_buffer_size: 100,
         excluded_hours_utc: excluded_hours,
         require_agreement: args.require_agreement,
+        direction_filter,
+        regime_filter,
+        regime_lookback: args.regime_lookback,
     };
 
     // Build executor config
@@ -251,10 +301,36 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
             .unwrap_or(dec!(0.85)),
         market_duration,
         use_fak_primary: args.use_fak || is_5m,
+        regime_bet_multipliers: {
+            let mut m = HashMap::new();
+            if (args.regime_mult_bullish - 1.0).abs() > f64::EPSILON {
+                m.insert("BULLISH".to_string(), args.regime_mult_bullish);
+            }
+            if (args.regime_mult_neutral - 1.0).abs() > f64::EPSILON {
+                m.insert("NEUTRAL".to_string(), args.regime_mult_neutral);
+            }
+            if (args.regime_mult_bearish - 1.0).abs() > f64::EPSILON {
+                m.insert("BEARISH".to_string(), args.regime_mult_bearish);
+            }
+            m
+        },
     };
 
+    if !executor_config.regime_bet_multipliers.is_empty() {
+        info!(
+            multipliers = ?executor_config.regime_bet_multipliers,
+            "Regime-based tiered sizing enabled"
+        );
+    }
+
     // Create runner (returns shared WebSocket book source for executor)
-    let (runner, signal_rx, book_source) = ClobTimingRunner::new(runner_config);
+    // Pass db_pool clone if regime filter needs it
+    let runner_pool = if regime_filter != RegimeFilter::None {
+        db_pool.clone()
+    } else {
+        None
+    };
+    let (runner, signal_rx, book_source) = ClobTimingRunner::new(runner_config, runner_pool);
     let runner_stop = runner.stop_handle();
     let runner_stats = runner.stats();
 

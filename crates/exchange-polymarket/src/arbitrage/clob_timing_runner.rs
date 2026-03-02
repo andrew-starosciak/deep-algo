@@ -30,6 +30,7 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -44,6 +45,138 @@ use tracing::{debug, info, warn};
 /// connection subscribed to the current token IDs. The executor reads
 /// from it for instant `best_ask()` lookups instead of REST calls.
 pub type SharedBookSource = Arc<parking_lot::RwLock<Option<PolymarketWebSocket>>>;
+
+/// Direction filter: restricts which first-move direction the bot will trade.
+///
+/// Analysis of ~470 simulated trades shows DOWN trades have 67.4% win rate (+6.54 P&L)
+/// while UP trades have 61.9% win rate (-6.41 P&L). Filtering to DOWN-only turns
+/// the bot from net-zero to profitable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DirectionFilter {
+    /// Trade both UP and DOWN first-moves (default — current behavior).
+    Both,
+    /// Only trade DOWN first-moves. Best overall P&L.
+    DownOnly,
+    /// Only trade UP first-moves.
+    UpOnly,
+}
+
+impl Default for DirectionFilter {
+    fn default() -> Self {
+        Self::Both
+    }
+}
+
+impl std::str::FromStr for DirectionFilter {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "both" => Ok(Self::Both),
+            "down-only" | "down" => Ok(Self::DownOnly),
+            "up-only" | "up" => Ok(Self::UpOnly),
+            _ => Err(format!("Invalid direction filter '{}'. Use: both, down-only, up-only", s)),
+        }
+    }
+}
+
+impl std::fmt::Display for DirectionFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Both => write!(f, "both"),
+            Self::DownOnly => write!(f, "down-only"),
+            Self::UpOnly => write!(f, "up-only"),
+        }
+    }
+}
+
+/// Market regime based on recent window outcomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarketRegime {
+    /// Majority (>50%) of last N windows went UP.
+    Bullish,
+    /// Majority (>50%) of last N windows went DOWN.
+    Bearish,
+    /// Mixed outcomes (no clear majority).
+    Neutral,
+}
+
+impl std::fmt::Display for MarketRegime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bullish => write!(f, "BULLISH"),
+            Self::Bearish => write!(f, "BEARISH"),
+            Self::Neutral => write!(f, "NEUTRAL"),
+        }
+    }
+}
+
+/// Regime filter: restricts trading based on recent window outcome regime.
+///
+/// Analysis shows DOWN trades after BULLISH regime have 77% win rate (+0.092/trade)
+/// and after NEUTRAL regime have 70.3% win rate (+0.055/trade). DOWN trades after
+/// BEARISH regime only have 54.7% win rate (mean-reversion kills the signal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegimeFilter {
+    /// No regime filtering (default).
+    None,
+    /// Only trade when regime is BULLISH or NEUTRAL (skip BEARISH).
+    /// Best combined with `DirectionFilter::DownOnly`.
+    NonBearish,
+    /// Only trade when regime is BEARISH or NEUTRAL (skip BULLISH).
+    NonBullish,
+    /// Only trade when regime is BULLISH.
+    BullishOnly,
+    /// Only trade when regime is BEARISH.
+    BearishOnly,
+}
+
+impl Default for RegimeFilter {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+impl std::str::FromStr for RegimeFilter {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "non-bearish" => Ok(Self::NonBearish),
+            "non-bullish" => Ok(Self::NonBullish),
+            "bullish-only" | "bullish" => Ok(Self::BullishOnly),
+            "bearish-only" | "bearish" => Ok(Self::BearishOnly),
+            _ => Err(format!(
+                "Invalid regime filter '{}'. Use: none, non-bearish, non-bullish, bullish-only, bearish-only",
+                s
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for RegimeFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => write!(f, "none"),
+            Self::NonBearish => write!(f, "non-bearish"),
+            Self::NonBullish => write!(f, "non-bullish"),
+            Self::BullishOnly => write!(f, "bullish-only"),
+            Self::BearishOnly => write!(f, "bearish-only"),
+        }
+    }
+}
+
+impl RegimeFilter {
+    /// Returns true if the given regime passes the filter.
+    pub fn allows(&self, regime: MarketRegime) -> bool {
+        match self {
+            Self::None => true,
+            Self::NonBearish => regime != MarketRegime::Bearish,
+            Self::NonBullish => regime != MarketRegime::Bullish,
+            Self::BullishOnly => regime == MarketRegime::Bullish,
+            Self::BearishOnly => regime == MarketRegime::Bearish,
+        }
+    }
+}
 
 /// Errors from the CLOB timing runner.
 #[derive(Error, Debug)]
@@ -87,6 +220,12 @@ pub struct ClobTimingConfig {
     /// When true, skip trades where displaced coins disagree on direction.
     /// Solo coins (only 1 displaced) are always allowed.
     pub require_agreement: bool,
+    /// Direction filter: restrict which first-move directions to trade.
+    pub direction_filter: DirectionFilter,
+    /// Regime filter: restrict trading based on recent window outcomes.
+    pub regime_filter: RegimeFilter,
+    /// Number of recent windows to consider for regime calculation (default: 4).
+    pub regime_lookback: u32,
 }
 
 impl Default for ClobTimingConfig {
@@ -103,6 +242,9 @@ impl Default for ClobTimingConfig {
             signal_buffer_size: 100,
             excluded_hours_utc: vec![4, 9, 21, 22, 23],
             require_agreement: false,
+            direction_filter: DirectionFilter::Both,
+            regime_filter: RegimeFilter::None,
+            regime_lookback: 4,
         }
     }
 }
@@ -185,6 +327,10 @@ pub struct ClobTimingRunner {
     stats: Arc<RwLock<ClobTimingRunnerStats>>,
     /// Shared WebSocket book source (updated at each window boundary).
     book_source: SharedBookSource,
+    /// Database pool for regime queries (optional).
+    db_pool: Option<PgPool>,
+    /// Cached regime per coin, refreshed at each window boundary.
+    regime_cache: HashMap<String, MarketRegime>,
 }
 
 impl ClobTimingRunner {
@@ -192,8 +338,12 @@ impl ClobTimingRunner {
     ///
     /// Returns the runner, a channel to receive signals, and a shared book
     /// source that provides real-time WebSocket order book data.
+    ///
+    /// `db_pool` is required when `regime_filter` is not `None` — it queries
+    /// `window_settlements` for recent outcomes to classify the market regime.
     pub fn new(
         config: ClobTimingConfig,
+        db_pool: Option<PgPool>,
     ) -> (Self, mpsc::Receiver<DirectionalSignal>, SharedBookSource) {
         let (signal_tx, signal_rx) = mpsc::channel(config.signal_buffer_size);
 
@@ -210,6 +360,8 @@ impl ClobTimingRunner {
             should_stop: Arc::new(AtomicBool::new(false)),
             stats: Arc::new(RwLock::new(ClobTimingRunnerStats::default())),
             book_source: Arc::clone(&book_source),
+            db_pool,
+            regime_cache: HashMap::new(),
         };
 
         (runner, signal_rx, book_source)
@@ -228,7 +380,7 @@ impl ClobTimingRunner {
     }
 
     /// Runs the CLOB timing scanner.
-    pub async fn run(self) -> Result<(), ClobTimingRunnerError> {
+    pub async fn run(mut self) -> Result<(), ClobTimingRunnerError> {
         if self.config.coins.is_empty() {
             return Err(ClobTimingRunnerError::Config(
                 "At least one coin is required".to_string(),
@@ -242,8 +394,15 @@ impl ClobTimingRunner {
             obs_start = self.config.observation_start_secs,
             obs_end = self.config.observation_end_secs,
             min_displacement = %self.config.min_displacement,
+            direction_filter = %self.config.direction_filter,
+            regime_filter = %self.config.regime_filter,
+            regime_lookback = self.config.regime_lookback,
             "Starting CLOB timing runner"
         );
+
+        if self.config.regime_filter != RegimeFilter::None && self.db_pool.is_none() {
+            warn!("Regime filter is set but no database pool provided — regime filter will be ignored");
+        }
 
         {
             let mut stats = self.stats.write().await;
@@ -255,7 +414,7 @@ impl ClobTimingRunner {
     }
 
     /// Main loop: discovers markets at window boundaries and polls within windows.
-    async fn main_loop(&self) -> Result<(), ClobTimingRunnerError> {
+    async fn main_loop(&mut self) -> Result<(), ClobTimingRunnerError> {
         let poll_interval = Duration::from_secs(self.config.poll_interval_secs);
         let mut coin_states: Vec<CoinWindowState> = Vec::new();
         let mut current_window_start_ms: Option<i64> = None;
@@ -290,6 +449,11 @@ impl ClobTimingRunner {
                     Ok(states) => {
                         // Connect WebSocket for real-time book data on new token IDs
                         self.connect_book_ws(&states).await;
+
+                        // Refresh regime cache at window boundary
+                        if self.config.regime_filter != RegimeFilter::None {
+                            self.refresh_regime_cache().await;
+                        }
 
                         coin_states = states;
                         current_window_start_ms = Some(window_start_ms);
@@ -482,6 +646,74 @@ impl ClobTimingRunner {
         }
     }
 
+    /// Refreshes the regime cache by querying recent window settlement outcomes.
+    ///
+    /// For each configured coin, fetches the last `regime_lookback` settled windows
+    /// from the database and classifies the regime as BULLISH (majority UP),
+    /// BEARISH (majority DOWN), or NEUTRAL.
+    async fn refresh_regime_cache(&mut self) {
+        let pool = match &self.db_pool {
+            Some(p) => p,
+            None => return,
+        };
+
+        let lookback = self.config.regime_lookback as i64;
+        self.regime_cache.clear();
+
+        for coin in &self.config.coins {
+            let coin_lower = coin.slug_prefix().to_lowercase();
+
+            let rows = sqlx::query_as::<_, (String,)>(
+                "SELECT outcome FROM ( \
+                     SELECT DISTINCT ON (window_start) window_start, outcome \
+                     FROM window_settlements \
+                     WHERE coin = $1 \
+                     ORDER BY window_start DESC, settled_at DESC \
+                 ) sub \
+                 LIMIT $2",
+            )
+            .bind(&coin_lower)
+            .bind(lookback)
+            .fetch_all(pool)
+            .await;
+
+            let regime = match rows {
+                Ok(outcomes) if outcomes.len() as i64 >= lookback => {
+                    let up_count = outcomes.iter().filter(|r| r.0 == "UP").count();
+                    let threshold = lookback as usize / 2 + 1; // strict majority: >50%
+                    if up_count >= threshold {
+                        MarketRegime::Bullish
+                    } else if (outcomes.len() - up_count) >= threshold {
+                        MarketRegime::Bearish
+                    } else {
+                        MarketRegime::Neutral
+                    }
+                }
+                Ok(outcomes) => {
+                    debug!(
+                        coin = coin.slug_prefix(),
+                        found = outcomes.len(),
+                        needed = lookback,
+                        "Insufficient settlement history for regime, defaulting to NEUTRAL"
+                    );
+                    MarketRegime::Neutral
+                }
+                Err(e) => {
+                    warn!(coin = coin.slug_prefix(), error = %e, "Failed to query regime, defaulting to NEUTRAL");
+                    MarketRegime::Neutral
+                }
+            };
+
+            info!(
+                coin = coin.slug_prefix(),
+                regime = %regime,
+                "Regime classification"
+            );
+            self.regime_cache
+                .insert(coin.slug_prefix().to_string(), regime);
+        }
+    }
+
     /// Polls for current prices and checks for displacement signals.
     ///
     /// Price source priority: WebSocket book (real-time) → Gamma API (cached fallback).
@@ -611,6 +843,42 @@ impl ClobTimingRunner {
                 (Direction::Down, down_price, state.down_token_id.clone())
             };
 
+            // Direction filter
+            let direction_allowed = match self.config.direction_filter {
+                DirectionFilter::Both => true,
+                DirectionFilter::DownOnly => direction == Direction::Down,
+                DirectionFilter::UpOnly => direction == Direction::Up,
+            };
+            if !direction_allowed {
+                debug!(
+                    coin = state.coin.slug_prefix(),
+                    direction = %direction,
+                    filter = %self.config.direction_filter,
+                    "DIRECTION FILTER: skipping"
+                );
+                continue;
+            }
+
+            // Regime filter
+            if self.config.regime_filter != RegimeFilter::None {
+                let coin_key = state.coin.slug_prefix().to_string();
+                let regime = self
+                    .regime_cache
+                    .get(&coin_key)
+                    .copied()
+                    .unwrap_or(MarketRegime::Neutral);
+                if !self.config.regime_filter.allows(regime) {
+                    info!(
+                        coin = state.coin.slug_prefix(),
+                        direction = %direction,
+                        regime = %regime,
+                        filter = %self.config.regime_filter,
+                        "REGIME FILTER: skipping"
+                    );
+                    continue;
+                }
+            }
+
             // Check max entry price
             if entry_price > self.config.max_entry_price {
                 debug!(
@@ -641,6 +909,12 @@ impl ClobTimingRunner {
 
             let timestamp = Utc::now();
 
+            // Look up current regime for this coin (if available)
+            let coin_regime = self
+                .regime_cache
+                .get(&state.coin.slug_prefix().to_string())
+                .map(|r| r.to_string());
+
             let signal = DirectionalSignal {
                 coin: state.coin.slug_prefix().to_string(),
                 direction,
@@ -654,6 +928,7 @@ impl ClobTimingRunner {
                 estimated_edge,
                 time_remaining_secs: 0,
                 timestamp,
+                regime: coin_regime,
             };
 
             candidates.push(CoinCandidate {
@@ -848,6 +1123,9 @@ mod tests {
         assert_eq!(config.poll_interval_secs, 5);
         assert_eq!(config.excluded_hours_utc, vec![4, 9, 21, 22, 23]);
         assert!(!config.require_agreement);
+        assert_eq!(config.direction_filter, DirectionFilter::Both);
+        assert_eq!(config.regime_filter, RegimeFilter::None);
+        assert_eq!(config.regime_lookback, 4);
     }
 
     #[test]
@@ -882,14 +1160,14 @@ mod tests {
     #[test]
     fn test_runner_creation() {
         let config = ClobTimingConfig::default();
-        let (runner, _rx, _book_source) = ClobTimingRunner::new(config);
+        let (runner, _rx, _book_source) = ClobTimingRunner::new(config, None);
         assert!(!runner.should_stop.load(Ordering::SeqCst));
     }
 
     #[test]
     fn test_stop_handle() {
         let config = ClobTimingConfig::default();
-        let (runner, _rx, _book_source) = ClobTimingRunner::new(config);
+        let (runner, _rx, _book_source) = ClobTimingRunner::new(config, None);
         let stop = runner.stop_handle();
         stop.store(true, Ordering::SeqCst);
         assert!(runner.should_stop.load(Ordering::SeqCst));
@@ -1035,5 +1313,92 @@ mod tests {
         assert!(!state.signal_emitted);
         state.signal_emitted = true;
         assert!(state.signal_emitted);
+    }
+
+    // =========================================================================
+    // Direction Filter
+    // =========================================================================
+
+    #[test]
+    fn test_direction_filter_parse() {
+        assert_eq!("both".parse::<DirectionFilter>().unwrap(), DirectionFilter::Both);
+        assert_eq!("down-only".parse::<DirectionFilter>().unwrap(), DirectionFilter::DownOnly);
+        assert_eq!("down".parse::<DirectionFilter>().unwrap(), DirectionFilter::DownOnly);
+        assert_eq!("up-only".parse::<DirectionFilter>().unwrap(), DirectionFilter::UpOnly);
+        assert_eq!("up".parse::<DirectionFilter>().unwrap(), DirectionFilter::UpOnly);
+        assert!("invalid".parse::<DirectionFilter>().is_err());
+    }
+
+    #[test]
+    fn test_direction_filter_display() {
+        assert_eq!(DirectionFilter::Both.to_string(), "both");
+        assert_eq!(DirectionFilter::DownOnly.to_string(), "down-only");
+        assert_eq!(DirectionFilter::UpOnly.to_string(), "up-only");
+    }
+
+    // =========================================================================
+    // Regime Filter
+    // =========================================================================
+
+    #[test]
+    fn test_regime_filter_parse() {
+        assert_eq!("none".parse::<RegimeFilter>().unwrap(), RegimeFilter::None);
+        assert_eq!("non-bearish".parse::<RegimeFilter>().unwrap(), RegimeFilter::NonBearish);
+        assert_eq!("non-bullish".parse::<RegimeFilter>().unwrap(), RegimeFilter::NonBullish);
+        assert_eq!("bullish-only".parse::<RegimeFilter>().unwrap(), RegimeFilter::BullishOnly);
+        assert_eq!("bullish".parse::<RegimeFilter>().unwrap(), RegimeFilter::BullishOnly);
+        assert_eq!("bearish-only".parse::<RegimeFilter>().unwrap(), RegimeFilter::BearishOnly);
+        assert_eq!("bearish".parse::<RegimeFilter>().unwrap(), RegimeFilter::BearishOnly);
+        assert!("invalid".parse::<RegimeFilter>().is_err());
+    }
+
+    #[test]
+    fn test_regime_filter_allows() {
+        // None allows everything
+        assert!(RegimeFilter::None.allows(MarketRegime::Bullish));
+        assert!(RegimeFilter::None.allows(MarketRegime::Bearish));
+        assert!(RegimeFilter::None.allows(MarketRegime::Neutral));
+
+        // NonBearish blocks bearish only
+        assert!(RegimeFilter::NonBearish.allows(MarketRegime::Bullish));
+        assert!(!RegimeFilter::NonBearish.allows(MarketRegime::Bearish));
+        assert!(RegimeFilter::NonBearish.allows(MarketRegime::Neutral));
+
+        // NonBullish blocks bullish only
+        assert!(!RegimeFilter::NonBullish.allows(MarketRegime::Bullish));
+        assert!(RegimeFilter::NonBullish.allows(MarketRegime::Bearish));
+        assert!(RegimeFilter::NonBullish.allows(MarketRegime::Neutral));
+
+        // BullishOnly allows only bullish
+        assert!(RegimeFilter::BullishOnly.allows(MarketRegime::Bullish));
+        assert!(!RegimeFilter::BullishOnly.allows(MarketRegime::Bearish));
+        assert!(!RegimeFilter::BullishOnly.allows(MarketRegime::Neutral));
+
+        // BearishOnly allows only bearish
+        assert!(!RegimeFilter::BearishOnly.allows(MarketRegime::Bullish));
+        assert!(RegimeFilter::BearishOnly.allows(MarketRegime::Bearish));
+        assert!(!RegimeFilter::BearishOnly.allows(MarketRegime::Neutral));
+    }
+
+    #[test]
+    fn test_regime_filter_display() {
+        assert_eq!(RegimeFilter::None.to_string(), "none");
+        assert_eq!(RegimeFilter::NonBearish.to_string(), "non-bearish");
+        assert_eq!(RegimeFilter::NonBullish.to_string(), "non-bullish");
+        assert_eq!(RegimeFilter::BullishOnly.to_string(), "bullish-only");
+        assert_eq!(RegimeFilter::BearishOnly.to_string(), "bearish-only");
+    }
+
+    #[test]
+    fn test_config_with_filters() {
+        let config = ClobTimingConfig {
+            direction_filter: DirectionFilter::DownOnly,
+            regime_filter: RegimeFilter::NonBearish,
+            regime_lookback: 6,
+            ..Default::default()
+        };
+        assert_eq!(config.direction_filter, DirectionFilter::DownOnly);
+        assert_eq!(config.regime_filter, RegimeFilter::NonBearish);
+        assert_eq!(config.regime_lookback, 6);
     }
 }

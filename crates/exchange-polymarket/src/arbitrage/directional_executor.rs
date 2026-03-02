@@ -116,6 +116,12 @@ pub struct DirectionalExecutorConfig {
     /// Use FAK as the primary order type instead of FOK.
     /// Better for thin-liquidity markets (e.g., 5m) where partial fills beat zero fills.
     pub use_fak_primary: bool,
+
+    /// Regime-based bet size multipliers.
+    /// Key = regime string ("BULLISH", "NEUTRAL", "BEARISH"), value = multiplier.
+    /// Applied to fixed_bet_size or Kelly output. Default: all 1.0.
+    #[serde(default)]
+    pub regime_bet_multipliers: std::collections::HashMap<String, f64>,
 }
 
 impl Default for DirectionalExecutorConfig {
@@ -137,6 +143,7 @@ impl Default for DirectionalExecutorConfig {
             max_entry_price: dec!(0.85),
             market_duration: MarketDuration::FifteenMin,
             use_fak_primary: false,
+            regime_bet_multipliers: std::collections::HashMap::new(),
         }
     }
 }
@@ -692,7 +699,7 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
             .await
             .unwrap_or(dec!(0));
 
-        let bet_size = if let Some(fixed) = self.config.fixed_bet_size {
+        let base_bet = if let Some(fixed) = self.config.fixed_bet_size {
             if fixed > balance {
                 warn!(
                     fixed = %fixed,
@@ -725,6 +732,33 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
                 }
             }
         };
+
+        // Apply regime-based bet size multiplier
+        let (bet_size, regime_mult) = if !self.config.regime_bet_multipliers.is_empty() {
+            let regime_key = signal.regime.as_deref().unwrap_or("NEUTRAL");
+            let mult = self
+                .config
+                .regime_bet_multipliers
+                .get(regime_key)
+                .copied()
+                .unwrap_or(1.0);
+            let scaled = (base_bet * Decimal::from_str(&format!("{:.2}", mult)).unwrap_or(Decimal::ONE))
+                .min(balance);
+            if scaled != base_bet {
+                info!(
+                    coin = signal.coin,
+                    regime = regime_key,
+                    multiplier = format!("{:.1}x", mult),
+                    base = %base_bet,
+                    scaled = %scaled,
+                    "Regime-based bet sizing"
+                );
+            }
+            (scaled, mult)
+        } else {
+            (base_bet, 1.0)
+        };
+        let _ = regime_mult; // used in logging above
 
         // Query the actual order book to get best ask price.
         // Gamma outcomePrices are stale mid/last-traded prices — using them
@@ -1520,6 +1554,7 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
                    signal_timestamp, timestamp
             FROM directional_trades
             WHERE settled = FALSE
+              AND timestamp > NOW() - INTERVAL '2 hours'
             ORDER BY timestamp ASC
             "#,
         )
