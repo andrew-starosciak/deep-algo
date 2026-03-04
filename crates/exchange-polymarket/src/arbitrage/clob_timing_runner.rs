@@ -226,6 +226,11 @@ pub struct ClobTimingConfig {
     pub regime_filter: RegimeFilter,
     /// Number of recent windows to consider for regime calculation (default: 4).
     pub regime_lookback: u32,
+    /// When true, add trend-following override on top of direction+regime filters.
+    /// Normal strategy (e.g. DOWN-only + non-bearish) still runs as the base.
+    /// Additionally, when macro trend is BULLISH/BEARISH and 3+ coins are displaced
+    /// in the trend direction, those trades override the direction and regime filters.
+    pub trend_following: bool,
 }
 
 impl Default for ClobTimingConfig {
@@ -245,6 +250,7 @@ impl Default for ClobTimingConfig {
             direction_filter: DirectionFilter::Both,
             regime_filter: RegimeFilter::None,
             regime_lookback: 4,
+            trend_following: false,
         }
     }
 }
@@ -331,6 +337,8 @@ pub struct ClobTimingRunner {
     db_pool: Option<PgPool>,
     /// Cached regime per coin, refreshed at each window boundary.
     regime_cache: HashMap<String, MarketRegime>,
+    /// Cross-coin macro trend (trend-following mode), refreshed at each window boundary.
+    macro_trend: Option<MarketRegime>,
 }
 
 impl ClobTimingRunner {
@@ -362,6 +370,7 @@ impl ClobTimingRunner {
             book_source: Arc::clone(&book_source),
             db_pool,
             regime_cache: HashMap::new(),
+            macro_trend: None,
         };
 
         (runner, signal_rx, book_source)
@@ -397,11 +406,23 @@ impl ClobTimingRunner {
             direction_filter = %self.config.direction_filter,
             regime_filter = %self.config.regime_filter,
             regime_lookback = self.config.regime_lookback,
+            trend_following = self.config.trend_following,
             "Starting CLOB timing runner"
         );
 
         if self.config.regime_filter != RegimeFilter::None && self.db_pool.is_none() {
             warn!("Regime filter is set but no database pool provided — regime filter will be ignored");
+        }
+
+        if self.config.trend_following && self.db_pool.is_none() {
+            warn!("Trend-following is enabled but no database pool provided — macro trend will default to NEUTRAL (no trades)");
+        }
+
+        if self.config.trend_following && self.config.coins.len() < 3 {
+            warn!(
+                coins = self.config.coins.len(),
+                "Trend-following override requires at least 3 coins for meaningful agreement"
+            );
         }
 
         {
@@ -451,8 +472,15 @@ impl ClobTimingRunner {
                         self.connect_book_ws(&states).await;
 
                         // Refresh regime cache at window boundary
-                        if self.config.regime_filter != RegimeFilter::None {
+                        if self.config.regime_filter != RegimeFilter::None
+                            || self.config.trend_following
+                        {
                             self.refresh_regime_cache().await;
+                        }
+
+                        // Refresh macro trend at window boundary (trend-following mode)
+                        if self.config.trend_following {
+                            self.refresh_macro_trend().await;
                         }
 
                         coin_states = states;
@@ -663,17 +691,20 @@ impl ClobTimingRunner {
         for coin in &self.config.coins {
             let coin_lower = coin.slug_prefix().to_lowercase();
 
+            let window_duration_secs = self.config.market_duration.window_secs() as i32;
+
             let rows = sqlx::query_as::<_, (String,)>(
                 "SELECT outcome FROM ( \
                      SELECT DISTINCT ON (window_start) window_start, outcome \
                      FROM window_settlements \
-                     WHERE coin = $1 \
+                     WHERE coin = $1 AND window_duration_secs = $3 \
                      ORDER BY window_start DESC, settled_at DESC \
                  ) sub \
                  LIMIT $2",
             )
             .bind(&coin_lower)
             .bind(lookback)
+            .bind(window_duration_secs)
             .fetch_all(pool)
             .await;
 
@@ -712,6 +743,105 @@ impl ClobTimingRunner {
             self.regime_cache
                 .insert(coin.slug_prefix().to_string(), regime);
         }
+    }
+
+    /// Refreshes the macro trend by looking at cross-coin settlement outcomes.
+    ///
+    /// Queries the last `regime_lookback` windows across ALL configured coins. For each
+    /// window, determines the majority direction (UP or DOWN among coins). If 3+ of the
+    /// last 4 windows had majority UP → Bullish. If 3+ DOWN → Bearish. Else Neutral.
+    async fn refresh_macro_trend(&mut self) {
+        let pool = match &self.db_pool {
+            Some(p) => p,
+            None => {
+                self.macro_trend = Some(MarketRegime::Neutral);
+                return;
+            }
+        };
+
+        let lookback = self.config.regime_lookback as i64;
+        let coin_slugs: Vec<String> = self
+            .config
+            .coins
+            .iter()
+            .map(|c| c.slug_prefix().to_lowercase())
+            .collect();
+
+        let window_duration_secs = self.config.market_duration.window_secs() as i32;
+
+        // Query: for each of the last N windows, count UP vs DOWN outcomes across all coins
+        let rows = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT up_coins, down_coins FROM ( \
+                 SELECT window_start, \
+                     SUM(CASE WHEN outcome = 'UP' THEN 1 ELSE 0 END) as up_coins, \
+                     SUM(CASE WHEN outcome = 'DOWN' THEN 1 ELSE 0 END) as down_coins \
+                 FROM ( \
+                     SELECT DISTINCT ON (window_start, coin) window_start, coin, outcome \
+                     FROM window_settlements \
+                     WHERE coin = ANY($1) AND window_duration_secs = $3 \
+                     ORDER BY window_start DESC, coin, settled_at DESC \
+                 ) sub \
+                 GROUP BY window_start \
+                 ORDER BY window_start DESC \
+                 LIMIT $2 \
+             ) outer_q",
+        )
+        .bind(&coin_slugs)
+        .bind(lookback)
+        .bind(window_duration_secs)
+        .fetch_all(pool)
+        .await;
+
+        let trend = match rows {
+            Ok(windows) if windows.len() as i64 >= lookback => {
+                // For each window, determine majority direction
+                let mut windows_up = 0u32;
+                let mut windows_down = 0u32;
+                for (up_coins, down_coins) in &windows {
+                    if up_coins > down_coins {
+                        windows_up += 1;
+                    } else if down_coins > up_coins {
+                        windows_down += 1;
+                    }
+                    // tied windows count as neither
+                }
+
+                // Require 75% of windows trending same direction (3 of 4)
+                let threshold = ((lookback as u32 * 3) + 3) / 4;
+                let result = if windows_up >= threshold {
+                    MarketRegime::Bullish
+                } else if windows_down >= threshold {
+                    MarketRegime::Bearish
+                } else {
+                    MarketRegime::Neutral
+                };
+
+                info!(
+                    windows_up = windows_up,
+                    windows_down = windows_down,
+                    lookback = lookback,
+                    threshold = threshold,
+                    "Macro trend window analysis"
+                );
+
+                result
+            }
+            Ok(windows) => {
+                debug!(
+                    found = windows.len(),
+                    needed = lookback,
+                    "Insufficient cross-coin settlement history for macro trend, defaulting to NEUTRAL"
+                );
+                MarketRegime::Neutral
+            }
+            Err(e) => {
+                warn!(error = %e, "Failed to query macro trend, defaulting to NEUTRAL");
+                MarketRegime::Neutral
+            }
+        };
+
+        info!(macro_trend = %trend, "Macro trend classification");
+        self.macro_trend = Some(trend);
     }
 
     /// Polls for current prices and checks for displacement signals.
@@ -778,6 +908,13 @@ impl ClobTimingRunner {
             signal: DirectionalSignal,
             displacement: Decimal,
             source: &'static str,
+            /// True if this candidate was blocked by the regime filter.
+            /// Can be overridden when all coins agree on direction.
+            regime_blocked: bool,
+            /// True if this candidate was rescued by trend-following override.
+            /// Would have been blocked by direction or regime filter, but matches
+            /// the macro trend. Requires 3+ coin agreement to actually trade.
+            trend_override: bool,
         }
 
         let mut candidates: Vec<CoinCandidate> = Vec::new();
@@ -849,7 +986,61 @@ impl ClobTimingRunner {
                 DirectionFilter::DownOnly => direction == Direction::Down,
                 DirectionFilter::UpOnly => direction == Direction::Up,
             };
-            if !direction_allowed {
+
+            // Check if trend-following can rescue a blocked candidate.
+            // Direction matches macro trend → candidate can override direction+regime filters
+            // if enough coins agree (checked in Pass 3).
+            let trend_matches = if self.config.trend_following {
+                let macro_trend = self.macro_trend.unwrap_or(MarketRegime::Neutral);
+                match (macro_trend, direction) {
+                    (MarketRegime::Bullish, Direction::Up) => true,
+                    (MarketRegime::Bearish, Direction::Down) => true,
+                    _ => false,
+                }
+            } else {
+                false
+            };
+
+            // Regime filter
+            let regime_allowed = if self.config.regime_filter != RegimeFilter::None {
+                let coin_key = state.coin.slug_prefix().to_string();
+                let regime = self
+                    .regime_cache
+                    .get(&coin_key)
+                    .copied()
+                    .unwrap_or(MarketRegime::Neutral);
+                self.config.regime_filter.allows(regime)
+            } else {
+                true
+            };
+
+            // Determine candidate status
+            let (regime_blocked, trend_override);
+            if direction_allowed && regime_allowed {
+                // Normal candidate — passes both filters
+                regime_blocked = false;
+                trend_override = false;
+            } else if trend_matches {
+                // Blocked by direction or regime filter, but rescued by macro trend.
+                // Will be validated in Pass 3 (requires 3+ coin agreement).
+                let coin_key = state.coin.slug_prefix().to_string();
+                let regime = self
+                    .regime_cache
+                    .get(&coin_key)
+                    .copied()
+                    .unwrap_or(MarketRegime::Neutral);
+                info!(
+                    coin = state.coin.slug_prefix(),
+                    direction = %direction,
+                    regime = %regime,
+                    macro_trend = %self.macro_trend.unwrap_or(MarketRegime::Neutral),
+                    direction_allowed,
+                    regime_allowed,
+                    "TREND OVERRIDE: candidate rescued by macro trend (pending 3+ coin agreement)"
+                );
+                regime_blocked = false;
+                trend_override = true;
+            } else if !direction_allowed {
                 debug!(
                     coin = state.coin.slug_prefix(),
                     direction = %direction,
@@ -857,26 +1048,23 @@ impl ClobTimingRunner {
                     "DIRECTION FILTER: skipping"
                 );
                 continue;
-            }
-
-            // Regime filter
-            if self.config.regime_filter != RegimeFilter::None {
+            } else {
+                // Direction allowed but regime blocked — can be overridden by 4-coin agreement
                 let coin_key = state.coin.slug_prefix().to_string();
                 let regime = self
                     .regime_cache
                     .get(&coin_key)
                     .copied()
                     .unwrap_or(MarketRegime::Neutral);
-                if !self.config.regime_filter.allows(regime) {
-                    info!(
-                        coin = state.coin.slug_prefix(),
-                        direction = %direction,
-                        regime = %regime,
-                        filter = %self.config.regime_filter,
-                        "REGIME FILTER: skipping"
-                    );
-                    continue;
-                }
+                info!(
+                    coin = state.coin.slug_prefix(),
+                    direction = %direction,
+                    regime = %regime,
+                    filter = %self.config.regime_filter,
+                    "REGIME FILTER: blocked (may be overridden by 4-coin agreement)"
+                );
+                regime_blocked = true;
+                trend_override = false;
             }
 
             // Check max entry price
@@ -937,6 +1125,8 @@ impl ClobTimingRunner {
                 signal,
                 displacement,
                 source,
+                regime_blocked,
+                trend_override,
             });
         }
 
@@ -1024,6 +1214,102 @@ impl ClobTimingRunner {
         } else {
             // Agreement filter disabled — pass through all candidates
             candidates
+        };
+
+        // ── Pass 3a: trend-following override ──
+        // Validate trend_override candidates: require 3+ coins displaced in the
+        // macro trend direction. If not enough agreement, drop them.
+        let total_coins = self.config.coins.len();
+        let survivors: Vec<CoinCandidate> = if survivors.iter().any(|c| c.trend_override) {
+            let macro_trend = self.macro_trend.unwrap_or(MarketRegime::Neutral);
+            let trend_direction = match macro_trend {
+                MarketRegime::Bullish => Some(Direction::Up),
+                MarketRegime::Bearish => Some(Direction::Down),
+                MarketRegime::Neutral => None,
+            };
+
+            if let Some(expected_dir) = trend_direction {
+                // Count coins displaced in the trend direction:
+                // new candidates + already-emitted coins with matching direction
+                let already_emitted_matching = coin_states
+                    .iter()
+                    .filter(|s| s.emitted_direction == Some(expected_dir))
+                    .count();
+                let new_matching = survivors
+                    .iter()
+                    .filter(|c| c.direction == expected_dir)
+                    .count();
+                let total_matching = already_emitted_matching + new_matching;
+                // Require 75% of configured coins (3 of 4, 4 of 5, etc.)
+                let min_required: usize = ((total_coins * 3) + 3) / 4;
+
+                if total_matching >= min_required {
+                    info!(
+                        macro_trend = %macro_trend,
+                        trend_direction = %expected_dir,
+                        displaced_coins = total_matching,
+                        min_required = min_required,
+                        "TREND OVERRIDE: 3+ coins confirm macro trend — overriding filters"
+                    );
+                    survivors
+                } else {
+                    // Not enough agreement — drop only trend_override candidates
+                    for c in survivors.iter().filter(|c| c.trend_override) {
+                        info!(
+                            coin = c.signal.coin,
+                            direction = %c.direction,
+                            macro_trend = %macro_trend,
+                            displaced_coins = total_matching,
+                            min_required = min_required,
+                            "TREND OVERRIDE: insufficient agreement — dropping"
+                        );
+                    }
+                    survivors.into_iter().filter(|c| !c.trend_override).collect()
+                }
+            } else {
+                // Macro trend is neutral — drop trend_override candidates
+                for c in survivors.iter().filter(|c| c.trend_override) {
+                    info!(
+                        coin = c.signal.coin,
+                        direction = %c.direction,
+                        "TREND OVERRIDE: macro trend is NEUTRAL — dropping"
+                    );
+                }
+                survivors.into_iter().filter(|c| !c.trend_override).collect()
+            }
+        } else {
+            survivors
+        };
+
+        // ── Pass 3b: regime override (4-coin agreement) ──
+        // When ALL configured coins agree on direction (displaced same way),
+        // override the regime filter for blocked coins.
+        let survivors: Vec<CoinCandidate> = if survivors.iter().any(|c| c.regime_blocked) {
+            let same_direction_count = survivors.len();
+            if same_direction_count >= total_coins && total_coins >= 4 {
+                for c in survivors.iter().filter(|c| c.regime_blocked) {
+                    info!(
+                        coin = c.signal.coin,
+                        direction = %c.direction,
+                        displaced_coins = same_direction_count,
+                        "REGIME OVERRIDE: 4-coin agreement overrides regime filter"
+                    );
+                }
+                survivors
+            } else {
+                for c in survivors.iter().filter(|c| c.regime_blocked) {
+                    info!(
+                        coin = c.signal.coin,
+                        direction = %c.direction,
+                        displaced_coins = same_direction_count,
+                        total_coins = total_coins,
+                        "REGIME FILTER: skipping (no 4-coin override)"
+                    );
+                }
+                survivors.into_iter().filter(|c| !c.regime_blocked).collect()
+            }
+        } else {
+            survivors
         };
 
         // Emit surviving candidates
@@ -1126,6 +1412,7 @@ mod tests {
         assert_eq!(config.direction_filter, DirectionFilter::Both);
         assert_eq!(config.regime_filter, RegimeFilter::None);
         assert_eq!(config.regime_lookback, 4);
+        assert!(!config.trend_following);
     }
 
     #[test]
@@ -1400,5 +1687,19 @@ mod tests {
         assert_eq!(config.direction_filter, DirectionFilter::DownOnly);
         assert_eq!(config.regime_filter, RegimeFilter::NonBearish);
         assert_eq!(config.regime_lookback, 6);
+        assert!(!config.trend_following);
+    }
+
+    #[test]
+    fn test_config_trend_following() {
+        let config = ClobTimingConfig {
+            trend_following: true,
+            ..Default::default()
+        };
+        assert!(config.trend_following);
+        // Trend following replaces direction/regime filters at runtime,
+        // but the config fields can still be set for fallback
+        assert_eq!(config.direction_filter, DirectionFilter::Both);
+        assert_eq!(config.regime_filter, RegimeFilter::None);
     }
 }

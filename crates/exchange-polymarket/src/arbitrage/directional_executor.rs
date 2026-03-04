@@ -733,21 +733,37 @@ impl<E: PolymarketExecutor> DirectionalExecutor<E> {
             }
         };
 
-        // Apply regime-based bet size multiplier
+        // Apply regime-based bet size multiplier — only when direction aligns with regime.
+        // Bullish regime + UP = 2x (high conviction), Bullish regime + DOWN = 1x (conflict).
+        // Bearish regime + DOWN = 2x (high conviction), Bearish regime + UP = 1x (conflict).
         let (bet_size, regime_mult) = if !self.config.regime_bet_multipliers.is_empty() {
             let regime_key = signal.regime.as_deref().unwrap_or("NEUTRAL");
-            let mult = self
-                .config
-                .regime_bet_multipliers
-                .get(regime_key)
-                .copied()
-                .unwrap_or(1.0);
+            let direction_aligned = matches!(
+                (regime_key, &signal.direction),
+                ("BULLISH", Direction::Up) | ("BEARISH", Direction::Down) | ("NEUTRAL", _)
+            );
+            let mult = if direction_aligned {
+                self.config
+                    .regime_bet_multipliers
+                    .get(regime_key)
+                    .copied()
+                    .unwrap_or(1.0)
+            } else {
+                info!(
+                    coin = signal.coin,
+                    regime = regime_key,
+                    direction = ?signal.direction,
+                    "Regime multiplier skipped: direction conflicts with regime"
+                );
+                1.0
+            };
             let scaled = (base_bet * Decimal::from_str(&format!("{:.2}", mult)).unwrap_or(Decimal::ONE))
                 .min(balance);
             if scaled != base_bet {
                 info!(
                     coin = signal.coin,
                     regime = regime_key,
+                    direction = ?signal.direction,
                     multiplier = format!("{:.1}x", mult),
                     base = %base_bet,
                     scaled = %scaled,

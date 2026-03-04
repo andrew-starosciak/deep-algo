@@ -156,6 +156,13 @@ pub struct ClobTimingArgs {
     /// Set to 0 to skip bearish regime entirely (same as regime-filter).
     #[arg(long, default_value = "1.0")]
     pub regime_mult_bearish: f64,
+
+    /// Enable trend-following override on top of direction+regime filters.
+    /// When macro trend is clear (3+ of last 4 windows same direction) and
+    /// 3+ coins are displaced matching the trend, overrides direction and
+    /// regime filters to take the trend trade.
+    #[arg(long)]
+    pub trend_following: bool,
 }
 
 impl ClobTimingArgs {
@@ -221,14 +228,16 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
         .map_err(|e| anyhow::anyhow!(e))?;
     let regime_filter = RegimeFilter::from_str(&args.regime_filter)
         .map_err(|e| anyhow::anyhow!(e))?;
-    let needs_db = args.persist || regime_filter != RegimeFilter::None;
+    let needs_db = args.persist || regime_filter != RegimeFilter::None || args.trend_following;
 
     // Connect to database if persistence is enabled or regime filter needs it
     let db_pool = if needs_db {
-        let db_reason = if args.persist && regime_filter != RegimeFilter::None {
-            "trade persistence + regime filter"
+        let db_reason = if args.persist && (regime_filter != RegimeFilter::None || args.trend_following) {
+            "trade persistence + trend/regime filter"
         } else if args.persist {
             "trade persistence"
+        } else if args.trend_following {
+            "trend-following"
         } else {
             "regime filter"
         };
@@ -258,6 +267,7 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
         direction_filter = %direction_filter,
         regime_filter = %regime_filter,
         regime_lookback = args.regime_lookback,
+        trend_following = args.trend_following,
         "Starting CLOB timing strategy"
     );
 
@@ -279,6 +289,7 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
         direction_filter,
         regime_filter,
         regime_lookback: args.regime_lookback,
+        trend_following: args.trend_following,
     };
 
     // Build executor config
@@ -325,7 +336,7 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
 
     // Create runner (returns shared WebSocket book source for executor)
     // Pass db_pool clone if regime filter needs it
-    let runner_pool = if regime_filter != RegimeFilter::None {
+    let runner_pool = if regime_filter != RegimeFilter::None || args.trend_following {
         db_pool.clone()
     } else {
         None
