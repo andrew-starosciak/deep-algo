@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import Card from "@/components/ui/Card";
 import Badge from "@/components/ui/Badge";
 import ScoreGauge from "./ScoreGauge";
@@ -11,7 +12,8 @@ interface Props {
   expanded?: boolean;
 }
 
-export default function ThesisCard({ thesis, expanded = false }: Props) {
+export default function ThesisCard({ thesis, expanded: initialExpanded = false }: Props) {
+  const [expanded, setExpanded] = useState(initialExpanded);
   const dirVariant =
     thesis.direction === "bullish"
       ? ("profit" as const)
@@ -50,8 +52,11 @@ export default function ThesisCard({ thesis, expanded = false }: Props) {
 
   return (
     <Card className={isDenied ? "opacity-70" : undefined}>
-      {/* Header */}
-      <div className="flex items-center justify-between mb-3">
+      {/* Header — clickable to toggle */}
+      <div
+        className="flex items-center justify-between mb-3 cursor-pointer"
+        onClick={() => setExpanded((e) => !e)}
+      >
         <div className="flex items-center gap-2">
           <span className="font-bold text-lg">{thesis.ticker}</span>
           <Badge label={thesis.direction} variant={dirVariant} />
@@ -62,9 +67,14 @@ export default function ThesisCard({ thesis, expanded = false }: Props) {
             />
           )}
         </div>
-        <span className="text-xs text-text-secondary">
-          {formatDateTime(thesis.created_at)}
-        </span>
+        <div className="flex items-center gap-2">
+          <span className="text-xs text-text-secondary">
+            {formatDateTime(thesis.created_at)}
+          </span>
+          <span className="text-xs text-text-secondary">
+            {expanded ? "▾" : "▸"}
+          </span>
+        </div>
       </div>
 
       {/* Rejection reason banner */}

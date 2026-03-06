@@ -11,9 +11,9 @@ const TIMEFRAMES = [
   { label: "All", days: 365 },
 ];
 
-export default function PnLChart() {
+export default function PnLChart({ account }: { account?: string }) {
   const [days, setDays] = useState(30);
-  const { data } = usePortfolioHistory(days);
+  const { data } = usePortfolioHistory(days, account);
   const chartRef = useRef<HTMLDivElement>(null);
   const chartInstance = useRef<unknown>(null);
 

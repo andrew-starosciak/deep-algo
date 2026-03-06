@@ -55,9 +55,9 @@ class RiskCheckerAgent(BaseAgent):
             except Exception as e:
                 logger.warning("IB account_summary failed, using default $200k: %s", e)
 
-        # 2. Open positions from DB
-        positions = await self.db.get_open_positions()
-        total_exposure = await self.db.get_total_options_exposure()
+        # 2. Open positions from DB (live only)
+        positions = await self.db.get_open_positions(account_type="live")
+        total_exposure = await self.db.get_total_options_exposure(account_type="live")
 
         # 3. Sector map from watchlist for correlation counting
         watchlist = await self.db.get_watchlist()

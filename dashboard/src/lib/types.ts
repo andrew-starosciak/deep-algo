@@ -13,6 +13,7 @@ export interface Position {
   realized_pnl: string;
   status: string;
   ib_con_id: number | null;
+  account_type?: string;
   opened_at: string;
   closed_at: string | null;
   close_reason: string | null;
@@ -40,6 +41,7 @@ export interface EquitySnapshot {
   total_realized_pnl: string;
   open_positions_count: number;
   total_options_exposure: string;
+  account_type?: string;
 }
 
 export interface PortfolioHistory {

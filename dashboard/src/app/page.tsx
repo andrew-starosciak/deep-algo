@@ -1,13 +1,16 @@
 "use client";
 
+import { useState } from "react";
 import { usePortfolio } from "@/lib/hooks";
+import AccountToggle, { type AccountFilter } from "@/components/ui/AccountToggle";
 import AccountStats from "@/components/portfolio/AccountStats";
 import PositionDistribution from "@/components/portfolio/PositionDistribution";
 import PnLChart from "@/components/portfolio/PnLChart";
 import PositionsTable from "@/components/portfolio/PositionsTable";
 
 export default function HomePage() {
-  const { data, isLoading, error } = usePortfolio();
+  const [account, setAccount] = useState<AccountFilter>("live");
+  const { data, isLoading, error } = usePortfolio(account);
 
   if (error) {
     return (
@@ -28,10 +31,13 @@ export default function HomePage() {
 
   return (
     <div className="flex flex-col gap-4">
+      <div className="flex items-center justify-between">
+        <AccountToggle value={account} onChange={setAccount} />
+      </div>
       <AccountStats data={data} />
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
         <div className="lg:col-span-3">
-          <PnLChart />
+          <PnLChart account={account} />
         </div>
         <div>
           <PositionDistribution
@@ -40,7 +46,7 @@ export default function HomePage() {
           />
         </div>
       </div>
-      <PositionsTable />
+      <PositionsTable account={account} />
     </div>
   );
 }

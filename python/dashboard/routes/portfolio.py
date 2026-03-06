@@ -20,21 +20,25 @@ def _dec(v) -> str:
 
 
 @router.get("/portfolio")
-async def portfolio_overview(request: Request):
+async def portfolio_overview(
+    request: Request,
+    account: str | None = Query(default=None),
+):
     db = request.app.state.db
+    acct = account if account and account != "all" else None
 
     positions, total_exposure, closed_count, latest_equity = await asyncio.gather(
-        db.get_open_positions(),
-        db.get_total_options_exposure(),
-        db.get_closed_positions_count(),
-        db.get_latest_equity(),
+        db.get_open_positions(account_type=acct),
+        db.get_total_options_exposure(account_type=acct),
+        db.get_closed_positions_count(account_type=acct),
+        db.get_latest_equity(account_type=acct),
     )
 
     total_unrealized = sum(Decimal(str(p.get("unrealized_pnl", 0))) for p in positions)
     total_cost = sum(Decimal(str(p.get("cost_basis", 0))) for p in positions)
     # Include realized P&L from ALL positions (open + closed) — partial closes
     # on open positions also have realized P&L
-    all_realized = await db.get_total_realized_pnl_all()
+    all_realized = await db.get_total_realized_pnl_all(account_type=acct)
 
     calls = [p for p in positions if p.get("right") == "call"]
     puts = [p for p in positions if p.get("right") == "put"]
@@ -57,7 +61,9 @@ async def portfolio_overview(request: Request):
 async def portfolio_history(
     request: Request,
     days: int = Query(default=30, ge=1, le=365),
+    account: str | None = Query(default=None),
 ):
     db = request.app.state.db
-    rows = await db.get_equity_history(days=days)
+    acct = account if account and account != "all" else None
+    rows = await db.get_equity_history(days=days, account_type=acct)
     return {"days": days, "snapshots": [serialize_row(r) for r in rows]}

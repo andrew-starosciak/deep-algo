@@ -22,24 +22,34 @@ class PositionManager:
     2. Open positions → update prices, enforce stop/target rules
     """
 
-    def __init__(self, db, ib_client, config: ManagerConfig | None = None, notifier=None):
+    def __init__(
+        self,
+        db,
+        ib_client,
+        config: ManagerConfig | None = None,
+        notifier=None,
+        account_type: str = "paper",
+    ):
         self.db = db
         self.ib = ib_client
         self.config = config or ManagerConfig()
         self.notifier = notifier
+        self.account_type = account_type
+        self._log_prefix = f"[{account_type.upper()}]"
 
     async def run(self) -> None:
         """Run the service loop until cancelled."""
         logger.info(
-            "PositionManager starting (poll every %ds)", self.config.poll_interval_secs
+            "%s PositionManager starting (poll every %ds)",
+            self._log_prefix, self.config.poll_interval_secs,
         )
 
         # Connect to IB Gateway with retry logic (handles ib_insync bug #303)
-        logger.info("Connecting to IB Gateway (may take 30-60s on fresh starts)...")
+        logger.info("%s Connecting to IB Gateway (may take 30-60s on fresh starts)...", self._log_prefix)
         try:
             await self.ib.connect(max_retries=5, retry_delay=5.0)
         except RuntimeError as e:
-            logger.error("Failed to connect to IB Gateway: %s", e)
+            logger.error("%s Failed to connect to IB Gateway: %s", self._log_prefix, e)
             logger.error(
                 "Troubleshooting:\n"
                 "  1. Check IB Gateway container is running: docker ps | grep ib-gateway\n"
@@ -50,7 +60,7 @@ class PositionManager:
             )
             raise
 
-        logger.info("Successfully connected to IB Gateway — position manager running")
+        logger.info("%s Successfully connected to IB Gateway — position manager running", self._log_prefix)
 
         try:
             while True:
@@ -68,29 +78,41 @@ class PositionManager:
         # 1. Sync positions from IB (IB is source of truth)
         await self._sync_positions()
 
-        # 2. Execute approved recommendations
-        approved = await self.db.get_approved_recommendations()
-        for rec in approved:
-            await self._execute_recommendation(rec)
+        # 2. Execute approved recommendations (paper account only —
+        #    live positions are entered manually and auto-linked to theses)
+        if self.account_type == "paper":
+            approved = await self.db.get_approved_recommendations()
+            for rec in approved:
+                await self._execute_recommendation(rec)
 
         # 3. Fetch open positions and check stop/target rules
-        positions = await self.db.get_open_positions()
+        positions = await self.db.get_open_positions(account_type=self.account_type)
         for pos_dict in positions:
             pos = OptionsPosition(**pos_dict)
             await self._update_and_check(pos)
 
     async def _sync_positions(self) -> None:
         """Reconcile DB positions with IB portfolio (IB is source of truth)."""
+        # Guard: skip sync if IB connection is not alive
+        if not self.ib.is_connected():
+            logger.warning("%s IB not connected — skipping sync", self._log_prefix)
+            return
+
         try:
             ib_items = await self.ib.portfolio()
         except Exception:
-            logger.warning("Failed to fetch IB portfolio — skipping sync")
+            logger.warning("%s Failed to fetch IB portfolio — skipping sync", self._log_prefix)
             return
 
-        # Filter to long options only
-        ib_options = [i for i in ib_items if i.sec_type == "OPT" and i.position > 0]
+        # Split IB items: active (position != 0) vs closed (position == 0 with realizedPNL)
+        ib_options = [i for i in ib_items if i.sec_type == "OPT" and i.position != 0]
+        ib_closed = {
+            i.con_id: Decimal(str(i.realized_pnl))
+            for i in ib_items
+            if i.sec_type == "OPT" and i.position == 0 and i.realized_pnl != 0
+        }
 
-        db_positions = await self.db.get_open_positions()
+        db_positions = await self.db.get_open_positions(account_type=self.account_type)
         db_by_con_id = {
             p["ib_con_id"]: p for p in db_positions if p.get("ib_con_id")
         }
@@ -102,9 +124,10 @@ class PositionManager:
             db_pos = db_by_con_id.get(ib_item.con_id)
 
             if db_pos is None:
-                # Fallback: match by contract details
+                # Fallback: match by contract details (scoped to this account)
                 db_pos = await self.db.find_position_by_contract(
-                    ib_item.symbol, ib_item.right, ib_item.strike, ib_item.expiry
+                    ib_item.symbol, ib_item.right, ib_item.strike, ib_item.expiry,
+                    account_type=self.account_type,
                 )
                 if db_pos:
                     await self.db.update_position_con_id(db_pos["id"], ib_item.con_id)
@@ -118,8 +141,8 @@ class PositionManager:
                     per_share = ib_item.avg_cost / 100 if ib_item.sec_type == "OPT" else ib_item.avg_cost
                     cost_basis = ib_item.avg_cost * ib_qty
                     logger.info(
-                        "Syncing %s qty: DB=%d → IB=%d (avg_cost=%s)",
-                        ib_item.symbol, db_qty, ib_qty, per_share,
+                        "%s Syncing %s qty: DB=%d → IB=%d (avg_cost=%s)",
+                        self._log_prefix, ib_item.symbol, db_qty, ib_qty, per_share,
                     )
                     await self.db.update_position_from_ib(
                         db_pos["id"], ib_qty, per_share,
@@ -148,26 +171,54 @@ class PositionManager:
                     "current_price": ib_item.market_price,
                     "cost_basis": cost_basis,
                     "unrealized_pnl": ib_item.unrealized_pnl,
+                    "account_type": self.account_type,
                 })
                 logger.info(
-                    "Synced external position: %s (con_id=%d, pos_id=%d)",
-                    ib_item.symbol, ib_item.con_id, pos_id,
+                    "%s Synced external position: %s (con_id=%d, pos_id=%d)",
+                    self._log_prefix, ib_item.symbol, ib_item.con_id, pos_id,
                 )
+                # Auto-link to most recent thesis for this ticker
+                try:
+                    rec_id = await self.db.auto_link_position_to_thesis(pos_id, ib_item.symbol)
+                    if rec_id:
+                        logger.info(
+                            "%s Auto-linked position #%d (%s) to thesis via rec #%d",
+                            self._log_prefix, pos_id, ib_item.symbol, rec_id,
+                        )
+                except Exception:
+                    logger.warning(
+                        "%s Failed to auto-link position #%d", self._log_prefix, pos_id
+                    )
 
         # Positions in DB but gone from IB → mark closed
+        # Safety: if IB returned zero options but DB has positions, the connection
+        # likely dropped mid-request — don't close anything.
+        if not ib_options and db_positions:
+            logger.warning(
+                "%s IB returned 0 options but DB has %d positions — skipping stale-close",
+                self._log_prefix, len(db_positions),
+            )
+            return
+
         ib_con_ids = {i.con_id for i in ib_options}
         for db_pos in db_positions:
             if db_pos["id"] not in seen_db_ids:
                 con_id = db_pos.get("ib_con_id")
                 if con_id and con_id not in ib_con_ids:
-                    # Use last tracked unrealized P&L as realized (best available)
-                    pnl = Decimal(str(db_pos.get("unrealized_pnl") or 0))
+                    # Prefer IB's reported realizedPNL (from zero-position portfolio items)
+                    # over our unrealized_pnl approximation
+                    if con_id in ib_closed:
+                        pnl = ib_closed[con_id]
+                        pnl_source = "IB realizedPNL"
+                    else:
+                        pnl = Decimal(str(db_pos.get("unrealized_pnl") or 0))
+                        pnl_source = "last unrealized"
                     await self.db.close_position(
                         db_pos["id"], "external", pnl
                     )
                     logger.info(
-                        "Closed stale position %d (no longer in IB), realized_pnl=%s",
-                        db_pos["id"], pnl,
+                        "%s Closed stale position %d (no longer in IB), realized_pnl=%s (%s)",
+                        self._log_prefix, db_pos["id"], pnl, pnl_source,
                     )
                     # Record outcome on the originating thesis
                     try:
@@ -178,7 +229,10 @@ class PositionManager:
                                 close_reason="external", position_id=db_pos["id"],
                             )
                     except Exception:
-                        logger.warning("Failed to update thesis outcome for position %d", db_pos["id"])
+                        logger.warning(
+                            "%s Failed to update thesis outcome for position %d",
+                            self._log_prefix, db_pos["id"],
+                        )
 
     async def _execute_recommendation(self, rec: dict) -> None:
         """Execute an approved recommendation: place order, record position."""
@@ -190,7 +244,7 @@ class PositionManager:
 
             # Check allocation before executing
             account = await self.ib.account_summary()
-            exposure = await self.db.get_total_options_exposure()
+            exposure = await self.db.get_total_options_exposure(account_type=self.account_type)
             position_usd = Decimal(str(rec["position_size_usd"]))
 
             approved, reason = check_allocation(
@@ -269,6 +323,7 @@ class PositionManager:
                     "cost_basis": cost_basis,
                     "unrealized_pnl": Decimal("0"),
                     "status": "open",
+                    "account_type": self.account_type,
                 })
 
                 await self.db.update_recommendation_status(rec_id, "filled")
@@ -281,12 +336,12 @@ class PositionManager:
             if self.notifier:
                 label = "*Submitted*" if fill.pending else "*Filled*"
                 await self.notifier.send(
-                    f"{label} rec #{rec_id}: {fill.quantity}x {ticker} "
+                    f"{self._log_prefix} {label} rec #{rec_id}: {fill.quantity}x {ticker} "
                     f"{rec['right']} {rec['strike']} @ ${fill.avg_fill_price}"
                 )
 
         except Exception as e:
-            logger.exception("Failed to execute rec %d", rec_id)
+            logger.exception("%s Failed to execute rec %d", self._log_prefix, rec_id)
             await self.db.update_recommendation_status(rec_id, "failed", str(e))
 
     async def _update_and_check(self, pos: OptionsPosition) -> None:
@@ -395,7 +450,7 @@ class PositionManager:
 
             if self.notifier:
                 await self.notifier.send(
-                    f"*{'Closed' if action.close_all else 'Partial close'}* "
+                    f"{self._log_prefix} *{'Closed' if action.close_all else 'Partial close'}* "
                     f"{pos.ticker} {qty}x {pos.right} {pos.strike} "
                     f"— {action.reason.value} (${realized})"
                 )
@@ -471,7 +526,7 @@ class PositionManager:
                 position_size_usd = equity * self.config.add_size_pct / Decimal("100")
 
             # Allocation check
-            exposure = await self.db.get_total_options_exposure()
+            exposure = await self.db.get_total_options_exposure(account_type=self.account_type)
             approved, reason = check_allocation(
                 position_size_usd, exposure, equity, self.config
             )
@@ -531,6 +586,7 @@ class PositionManager:
                     "current_price": fill.avg_fill_price,
                     "cost_basis": cost_basis,
                     "unrealized_pnl": Decimal("0"),
+                    "account_type": self.account_type,
                 })
                 logger.info(
                     "Review add filled: BUY %d %s %s %s @ %s",
@@ -540,7 +596,7 @@ class PositionManager:
             if self.notifier:
                 label = "*Submitted*" if fill.pending else "*Filled*"
                 await self.notifier.send(
-                    f"{label} review add: {fill.quantity}x {pos.ticker} "
+                    f"{self._log_prefix} {label} review add: {fill.quantity}x {pos.ticker} "
                     f"{pos.right} {pos.strike} @ ${fill.avg_fill_price}"
                 )
 

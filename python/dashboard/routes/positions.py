@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from dashboard.auth import verify_token
 from dashboard.serialization import serialize_row
@@ -16,10 +16,12 @@ router = APIRouter(prefix="/api", tags=["positions"], dependencies=[Depends(veri
 async def list_positions(
     request: Request,
     status: Literal["open", "closed", "all"] = "open",
+    account: str | None = Query(default=None),
 ):
     db = request.app.state.db
     s = status if status != "all" else None
-    rows = await db.get_all_positions(status=s)
+    acct = account if account and account != "all" else None
+    rows = await db.get_all_positions(status=s, account_type=acct)
     positions = [serialize_row(r) for r in rows]
 
     # Attach add-on and reduce events to each position

@@ -17,9 +17,9 @@ interface Props {
 
 export default function TickerDetail({ ticker }: Props) {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
-  const { data: thesesData, isLoading } = useTickerTheses(ticker);
-  const { data: reviewsData } = useTickerReviews(ticker);
-  const { data: recsData } = useRecommendations();
+  const { data: thesesData, isLoading } = useTickerTheses(ticker, "live");
+  const { data: reviewsData } = useTickerReviews(ticker, "live");
+  const { data: recsData } = useRecommendations("all", "live");
 
   const tickerRecs =
     recsData?.recommendations.filter((r) => r.ticker === ticker) || [];

@@ -86,7 +86,7 @@ DUMPS_DIR="$PROJECT_ROOT/data/aws-dumps"
 declare -A SERVICES
 SERVICES[collector]="collector|/tmp/collector.pid|/tmp/collector.log|algo-trade collect-signals|collect-signals|--duration 365d --coins btc,eth,sol,xrp --sources all --signals --durations 5m,15m"
 # Previous exclude-hours for weekdays: 3,4,5,6,9,12,13,14,23
-SERVICES[timing]="clob-timing|/tmp/clob-timing.pid|/tmp/clob-timing.log|algo-trade clob-timing|clob-timing|--market-duration 15m --mode live --duration 24h --coins btc,eth,sol,xrp --min-displacement 0.20 --observation-end 180 --bet-size 10 --use-fak --exclude-hours 1,3,5,6,12,13,14,15 --max-position 100 --max-trades-per-window 4 --require-agreement --direction-filter down-only --regime-filter non-bearish --trend-following --regime-mult-bullish 2.0 --verbose --persist"
+SERVICES[timing]="clob-timing|/tmp/clob-timing.pid|/tmp/clob-timing.log|algo-trade clob-timing|clob-timing|--market-duration 15m --mode live --duration 24h --coins btc,eth,sol,xrp --min-displacement 0.20 --observation-end 180 --bet-size 10 --use-fak --exclude-hours 1,3,5,6,9,12,13,14,15,23 --max-position 100 --max-trades-per-window 4 --require-agreement --direction-filter down-only --regime-filter non-bearish --trend-following --regime-mult-bullish 2.0 --verbose --persist"
 SERVICES[timing-5m]="clob-timing-5m|/tmp/clob-timing-5m.pid|/tmp/clob-timing-5m.log|algo-trade clob-timing --market-duration 5m|clob-timing|--market-duration 5m --mode live --duration 24h --coins eth,sol,xrp --min-displacement 0.05 --bet-size 5 --observation-delay 60 --observation-end 150 --exclude-hours 2,7,10 --max-entry-price 0.75 --max-position 20 --max-trades-per-window 4 --verbose --persist"
 SERVICES[cross-market]="cross-market-auto|/tmp/cross_market_auto.pid|/tmp/cross_market_auto.log|algo-trade cross-market-auto|cross-market-auto|--mode paper --duration 1h --pair all --persist --verbose"
 SERVICES[directional]="directional|/tmp/directional.pid|/tmp/directional.log|algo-trade directional-auto|directional-auto|--mode paper --duration 1h --coins btc,eth,sol,xrp --persist"
@@ -1048,6 +1048,43 @@ cmd_local() {
 }
 
 # =============================================================================
+# EC2: tick-sync — pull trade_ticks to local before retention drops them
+# =============================================================================
+
+cmd_tick_sync() {
+    load_state
+
+    local days="${1:-3}"
+    local out_dir="$PROJECT_ROOT/data/trade-ticks"
+    mkdir -p "$out_dir"
+
+    local date_stamp
+    date_stamp=$(date +%Y%m%d_%H%M%S)
+    local out_file="$out_dir/trade_ticks_${date_stamp}.csv.gz"
+
+    info "Pulling trade_ticks (last ${days} days) from $PUBLIC_IP..."
+
+    local row_count
+    row_count=$(remote_ssh "PGPASSWORD=algo_trade_local psql -h localhost -U algo -d algo_trade -tAc \
+        \"SELECT count(*) FROM trade_ticks WHERE timestamp > now() - interval '${days} days'\"" 2>/dev/null)
+    info "Rows to export: ${row_count:-?}"
+
+    remote_ssh "PGPASSWORD=algo_trade_local psql -h localhost -U algo -d algo_trade -c \
+        \"COPY (SELECT * FROM trade_ticks WHERE timestamp > now() - interval '${days} days' ORDER BY timestamp) TO STDOUT WITH CSV HEADER\"" \
+        | gzip > "$out_file"
+
+    local file_size
+    file_size=$(du -h "$out_file" | cut -f1)
+    info "Saved: $out_file ($file_size)"
+
+    # Show what's already stored locally
+    local total_files total_size
+    total_files=$(ls -1 "$out_dir"/trade_ticks_*.csv.gz 2>/dev/null | wc -l)
+    total_size=$(du -sh "$out_dir" 2>/dev/null | cut -f1)
+    dim "Local archive: $total_files files, $total_size total in data/trade-ticks/"
+}
+
+# =============================================================================
 # Main dispatcher
 # =============================================================================
 
@@ -1070,6 +1107,7 @@ case "$subcmd" in
     latency)          cmd_latency "$@" ;;
     preflight)        cmd_preflight ;;
     settle)           cmd_settle "$@" ;;
+    tick-sync)        cmd_tick_sync "$@" ;;
     local)            cmd_local "$@" ;;
     help|--help|-h|"")
         echo "Polymarket Trading System"
@@ -1092,6 +1130,7 @@ case "$subcmd" in
         echo "  latency [rounds]         Polymarket API latency test"
         echo "  preflight                Auth/balance/market checks"
         echo "  settle [opts]            Settle unsettled trades"
+        echo "  tick-sync [days]         Pull trade_ticks to local (default: 3 days)"
         echo ""
         echo "Local Commands:"
         echo "  local <svc> [opts]       Run service locally (foreground, cargo run)"

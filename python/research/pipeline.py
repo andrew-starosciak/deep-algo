@@ -36,10 +36,13 @@ class ResearchPipeline:
         ]
         labels = ["NEWS", "TECHNICALS", "OPTIONS FLOW", "EARNINGS", "MACRO", "SECTOR CONTEXT"]
 
-        # Add pre-market pricing and regime signal for morning scans
+        # Add pre-market pricing for morning scans only
         if mode == "premarket":
             tasks.append(premarket.snapshot(ticker))
             labels.append("PRE-MARKET")
+
+        # Add regime signal for premarket and midday (useful context for both)
+        if mode in ("premarket", "midday"):
             tasks.append(self._regime_report())
             labels.append("MARKET REGIME")
 

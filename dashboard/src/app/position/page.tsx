@@ -56,12 +56,13 @@ function PositionDetail() {
   const { position: p, recommendation: rec, thesis, reviews } = data;
   const unrealized = parseFloat(p.unrealized_pnl);
   const realized = parseFloat(p.realized_pnl);
-  const totalPnL = unrealized + realized;
-  const cost = parseFloat(p.cost_basis);
-  const originalCost = cost + realized;
-  const pnlPct = originalCost > 0 ? (totalPnL / originalCost) * 100 : 0;
-  const dte = daysToExpiry(p.expiry);
   const isOpen = p.status === "open";
+  // For closed positions, realized P&L is the final P&L; unrealized is stale
+  const totalPnL = isOpen ? unrealized + realized : realized;
+  const cost = parseFloat(p.cost_basis);
+  const originalCost = cost + (isOpen ? realized : 0);
+  const pnlPct = originalCost > 0 ? (totalPnL / originalCost) * 100 : cost > 0 ? (totalPnL / cost) * 100 : 0;
+  const dte = daysToExpiry(p.expiry);
 
   return (
     <div className="flex flex-col gap-4 max-w-4xl">
@@ -104,18 +105,18 @@ function PositionDetail() {
               <div className="font-medium">{formatCurrency(p.avg_fill_price)}</div>
             </div>
             <div>
-              <div className="text-text-secondary text-xs">Current</div>
-              <div className="font-medium">{formatCurrency(p.current_price)}</div>
+              <div className="text-text-secondary text-xs">{isOpen ? "Current" : "Cost Basis"}</div>
+              <div className="font-medium">{isOpen ? formatCurrency(p.current_price) : formatCurrency(p.cost_basis)}</div>
             </div>
             <div>
-              <div className="text-text-secondary text-xs">Total P&L</div>
+              <div className="text-text-secondary text-xs">{isOpen ? "Total P&L" : "Realized P&L"}</div>
               <div className={`font-medium ${getPnLColor(totalPnL)}`}>
                 {formatPnL(totalPnL)} ({pnlPct >= 0 ? "+" : ""}{pnlPct.toFixed(1)}%)
               </div>
             </div>
           </div>
 
-          {unrealized !== 0 && realized !== 0 && (
+          {isOpen && unrealized !== 0 && realized !== 0 && (
             <div className="flex gap-4 text-xs text-text-secondary">
               <span>
                 Unrealized: <span className={getPnLColor(unrealized)}>{formatPnL(unrealized)}</span>
@@ -229,8 +230,63 @@ function RecommendationCard({ rec }: { rec: NonNullable<import("@/lib/types").Po
   );
 }
 
+/** Minimal markdown rendering for review reasoning (headers, bold, lists, paragraphs). */
+function renderReviewMarkdown(text: string) {
+  return text.split("\n\n").map((block, i) => {
+    const trimmed = block.trim();
+    if (!trimmed) return null;
+
+    if (trimmed.startsWith("### ")) {
+      return (
+        <h4 key={i} className="text-xs font-semibold text-text-primary mt-3 mb-1">
+          {trimmed.slice(4)}
+        </h4>
+      );
+    }
+    if (trimmed.startsWith("## ")) {
+      return (
+        <h3 key={i} className="text-sm font-semibold text-text-primary mt-3 mb-1">
+          {trimmed.slice(3)}
+        </h3>
+      );
+    }
+
+    const lines = trimmed.split("\n");
+    if (lines.every((l) => l.trimStart().startsWith("- "))) {
+      return (
+        <ul key={i} className="list-disc list-inside space-y-0.5 text-xs text-text-secondary">
+          {lines.map((l, j) => (
+            <li key={j}>{formatReviewInline(l.trimStart().slice(2))}</li>
+          ))}
+        </ul>
+      );
+    }
+
+    return (
+      <p key={i} className="text-xs text-text-secondary mt-1">
+        {formatReviewInline(trimmed)}
+      </p>
+    );
+  });
+}
+
+function formatReviewInline(text: string) {
+  const parts = text.split(/(\*\*[^*]+\*\*)/g);
+  return parts.map((part, i) => {
+    if (part.startsWith("**") && part.endsWith("**")) {
+      return (
+        <strong key={i} className="text-text-primary font-medium">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    return part;
+  });
+}
+
 function ReviewRow({ review }: { review: PositionReview }) {
   const [expanded, setExpanded] = useState(false);
+  const isPostClose = review.review_type === "postclose";
 
   const actionVariant = (a: string) => {
     if (a === "hold") return "neutral" as const;
@@ -241,11 +297,17 @@ function ReviewRow({ review }: { review: PositionReview }) {
 
   return (
     <Card className="!p-3">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
+      <div
+        className="flex items-center justify-between cursor-pointer"
+        onClick={() => setExpanded((e) => !e)}
+      >
+        <div className="flex items-center gap-2 flex-wrap">
           <span className="text-xs text-text-secondary">
             {formatDateTime(review.created_at)}
           </span>
+          {isPostClose && (
+            <Badge label="POST-CLOSE" variant="accent" />
+          )}
           <Badge
             label={review.recommended_action?.toUpperCase() || review.review_type}
             variant={actionVariant(review.recommended_action)}
@@ -256,18 +318,29 @@ function ReviewRow({ review }: { review: PositionReview }) {
             <span className="text-xs text-loss">thesis invalidated</span>
           )}
         </div>
-        {review.executed_status && (
-          <Badge
-            label={review.executed_status}
-            variant={review.executed_status === "success" ? "profit" : "neutral"}
-          />
-        )}
+        <div className="flex items-center gap-2">
+          {review.executed_status && (
+            <Badge
+              label={review.executed_status}
+              variant={review.executed_status === "success" ? "profit" : "neutral"}
+            />
+          )}
+          <span className="text-xs text-text-secondary">
+            {expanded ? "\u25BE" : "\u25B8"}
+          </span>
+        </div>
       </div>
 
       {review.reasoning && (
-        <p className="text-xs text-text-secondary mt-1.5 line-clamp-2">
-          {review.reasoning}
-        </p>
+        <div className={`mt-1.5 ${expanded ? "" : "line-clamp-3"}`}>
+          {expanded ? (
+            renderReviewMarkdown(review.reasoning)
+          ) : (
+            <p className="text-xs text-text-secondary line-clamp-3">
+              {review.reasoning}
+            </p>
+          )}
+        </div>
       )}
 
       {review.executed_at && review.recommended_action === "add" && (
@@ -276,17 +349,9 @@ function ReviewRow({ review }: { review: PositionReview }) {
         </div>
       )}
 
-      {review.review_research && (
-        <button
-          onClick={() => setExpanded(!expanded)}
-          className="text-xs text-accent hover:underline mt-1"
-        >
-          {expanded ? "Hide research" : "Research at time of review"}
-        </button>
-      )}
-
       {expanded && review.review_research && (
         <div className="mt-2 p-2 bg-bg-primary rounded border border-border/50 text-xs text-text-secondary">
+          <div className="text-xs font-medium text-text-primary mb-1">Research at time of review</div>
           {typeof review.review_research === "object" &&
           review.review_research !== null ? (
             <pre className="whitespace-pre-wrap">

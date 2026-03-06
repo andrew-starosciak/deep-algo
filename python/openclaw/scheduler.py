@@ -90,16 +90,25 @@ class WorkflowScheduler:
         self,
         engine: Any,
         db: Any,
-        ib_client: Any,
+        ib_client: Any = None,
         notifier: Any = None,
         auto_approve: bool = False,
+        *,
+        ib_paper: Any = None,
+        ib_live: Any = None,
+        account_type: str = "paper",
     ):
         self.engine = engine
         self.db = db
+        # Backward compat: single ib_client treated as paper
         self.ib_client = ib_client
+        self.ib_paper = ib_paper
+        self.ib_live = ib_live
         self.notifier = notifier
         self.auto_approve = auto_approve
-        self._position_manager = None
+        self._single_account_type = account_type
+        self._position_manager = None  # Legacy single-account ref
+        self._position_managers: dict[str, Any] = {}  # account_type → PositionManager
         self._cron_jobs: list[_CronJob] = []
         self._current_regime: dict | None = None  # Latest regime signal
 
@@ -150,10 +159,45 @@ class WorkflowScheduler:
             await self.notifier.start()
             logger.info("Discord bot started, now connecting to IB...")
 
-        await self.ib_client.connect()
-        self._position_manager = PositionManager(
-            db=self.db, ib_client=self.ib_client, notifier=self.notifier,
-        )
+        # Dual-account mode: connect both gateways
+        if self.ib_paper or self.ib_live:
+            connect_tasks = []
+            if self.ib_paper:
+                connect_tasks.append(("paper", self.ib_paper))
+            if self.ib_live:
+                connect_tasks.append(("live", self.ib_live))
+
+            results = await asyncio.gather(
+                *[client.connect() for _, client in connect_tasks],
+                return_exceptions=True,
+            )
+            for (acct_type, client), result in zip(connect_tasks, results):
+                if isinstance(result, Exception):
+                    logger.error(
+                        "%s gateway failed to connect: %s", acct_type.upper(), result
+                    )
+                else:
+                    logger.info("%s gateway connected", acct_type.upper())
+                    mgr = PositionManager(
+                        db=self.db, ib_client=client, notifier=self.notifier,
+                        account_type=acct_type,
+                    )
+                    self._position_managers[acct_type] = mgr
+
+            # Set legacy ref to paper manager for backward compat
+            self._position_manager = self._position_managers.get("paper")
+            # Also set ib_client to paper for thesis workflows (contract selection, etc.)
+            self.ib_client = self.ib_paper or self.ib_live
+        else:
+            # Single-account mode (backward compat)
+            await self.ib_client.connect()
+            acct = self._single_account_type
+            mgr = PositionManager(
+                db=self.db, ib_client=self.ib_client, notifier=self.notifier,
+                account_type=acct,
+            )
+            self._position_manager = mgr
+            self._position_managers[acct] = mgr
 
         # Wire position manager into Discord bot (after IB is connected)
         if self.notifier:
@@ -173,11 +217,20 @@ class WorkflowScheduler:
         finally:
             tick_task.cancel()
             cron_task.cancel()
-            await self.ib_client.disconnect()
+            for acct_type, mgr in self._position_managers.items():
+                try:
+                    await mgr.ib.disconnect()
+                except Exception:
+                    logger.warning("Failed to disconnect %s gateway", acct_type)
+            # Disconnect legacy single client if not already handled
+            if self.ib_client and not self.ib_paper and not self.ib_live:
+                await self.ib_client.disconnect()
 
     async def _position_tick_loop(self) -> None:
         """Continuous position monitoring during market hours (every 30s)."""
-        poll_interval = self._position_manager.config.poll_interval_secs
+        # Use first manager's poll interval (they should all match)
+        first_mgr = next(iter(self._position_managers.values()), None)
+        poll_interval = first_mgr.config.poll_interval_secs if first_mgr else 30
 
         logger.info("Position tick loop started (every %ds during market hours)", poll_interval)
 
@@ -189,9 +242,18 @@ class WorkflowScheduler:
                 is_weekday = now.weekday() < 5
 
                 if is_weekday and market_open <= now <= market_close:
-                    await self._position_manager._tick()
+                    for mgr in self._position_managers.values():
+                        # Only tick live positions — skip paper account
+                        if mgr.account_type == "paper":
+                            continue
+                        try:
+                            await mgr._tick()
+                        except Exception:
+                            logger.exception(
+                                "Position tick error for %s account", mgr.account_type
+                            )
                     await self._execute_deferred_reviews()
-                    await self._record_equity_snapshot()
+                    await self._record_equity_snapshots()
                 elif is_weekday and now < market_open:
                     # Sleep until market open
                     wait_secs = (market_open - now).total_seconds()
@@ -205,24 +267,48 @@ class WorkflowScheduler:
 
             await asyncio.sleep(poll_interval)
 
-    async def _record_equity_snapshot(self) -> None:
-        """Record an equity snapshot after each position tick."""
-        try:
-            account = await self.ib_client.account_summary()
-            positions = await self.db.get_open_positions()
-            total_unrealized = sum(Decimal(str(p.get("unrealized_pnl", 0))) for p in positions)
-            total_exposure = await self.db.get_total_options_exposure()
-            total_realized = await self.db.get_total_realized_pnl()
+    async def _record_equity_snapshots(self) -> None:
+        """Record equity snapshots for live account only."""
+        for acct_type, mgr in self._position_managers.items():
+            if acct_type == "paper":
+                continue
+            try:
+                account = await mgr.ib.account_summary()
+                positions = await self.db.get_open_positions(account_type=acct_type)
+                total_unrealized = sum(
+                    Decimal(str(p.get("unrealized_pnl", 0))) for p in positions
+                )
+                total_exposure = await self.db.get_total_options_exposure(
+                    account_type=acct_type
+                )
+                total_realized = await self.db.get_total_realized_pnl(
+                    account_type=acct_type
+                )
 
-            await self.db.insert_equity_snapshot(
-                net_liquidation=account.net_liquidation,
-                total_unrealized_pnl=total_unrealized,
-                total_realized_pnl=total_realized,
-                open_positions_count=len(positions),
-                total_options_exposure=total_exposure,
+                await self.db.insert_equity_snapshot(
+                    net_liquidation=account.net_liquidation,
+                    total_unrealized_pnl=total_unrealized,
+                    total_realized_pnl=total_realized,
+                    open_positions_count=len(positions),
+                    total_options_exposure=total_exposure,
+                    account_type=acct_type,
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to record equity snapshot for %s", acct_type, exc_info=True
+                )
+
+    def _get_manager_for_position(self, pos: dict):
+        """Return the PositionManager for a position's account_type."""
+        acct = pos.get("account_type", "paper")
+        mgr = self._position_managers.get(acct)
+        if mgr is None:
+            logger.warning(
+                "No manager for account_type=%s (position #%s) — falling back",
+                acct, pos.get("id"),
             )
-        except Exception:
-            logger.warning("Failed to record equity snapshot", exc_info=True)
+            mgr = self._position_manager
+        return mgr
 
     async def _execute_deferred_reviews(self) -> None:
         """Pick up reviews deferred from premarket and execute during market hours."""
@@ -246,16 +332,23 @@ class WorkflowScheduler:
                     await self.db.update_review_execution(review_id, "skipped")
                     continue
 
+                mgr = self._get_manager_for_position(fresh_pos)
+                if mgr is None:
+                    await self.db.update_review_execution(review_id, "skipped")
+                    continue
+
                 pos_obj = _OP(**fresh_pos)
                 review_data = {
                     "recommended_action": review["recommended_action"],
                     "thesis_still_valid": review.get("thesis_still_valid"),
                     "reasoning": review.get("reasoning"),
                 }
-                exec_status = await self._position_manager.execute_review(
+                exec_status, exec_qty, exec_pnl = await mgr.execute_review(
                     review_data, pos_obj
                 )
-                await self.db.update_review_execution(review_id, exec_status)
+                await self.db.update_review_execution(
+                    review_id, exec_status, exec_qty or None, exec_pnl or None,
+                )
                 logger.info(
                     "Executed deferred review #%d for position #%d: %s",
                     review_id, position_id, exec_status,
@@ -303,7 +396,7 @@ class WorkflowScheduler:
                 # Still run position reviews for open positions
                 for ticker in tickers:
                     try:
-                        open_positions = await self.db.get_open_positions_for_ticker(ticker)
+                        open_positions = await self.db.get_open_positions_for_ticker(ticker, account_type="live")
                         if open_positions:
                             await self._run_position_review(ticker, open_positions)
                     except Exception:
@@ -339,7 +432,7 @@ class WorkflowScheduler:
             return
 
         try:
-            all_open = await self.db.get_open_positions()
+            all_open = await self.db.get_open_positions(account_type="live")
         except Exception:
             logger.exception("Failed to fetch positions for regime overrides")
             return
@@ -351,8 +444,11 @@ class WorkflowScheduler:
                 if action is None:
                     continue
 
+                # Find the correct manager for this position's account
+                mgr = self._get_manager_for_position(pos_data)
+
                 # Execute the override
-                if self._position_manager:
+                if mgr:
                     if action.close_all:
                         logger.warning(
                             "REGIME OVERRIDE: closing %s (reason=%s)",
@@ -386,7 +482,7 @@ class WorkflowScheduler:
                             review_data=review_data,
                         )
                     else:
-                        await self._position_manager._execute_stop_action(pos, action)
+                        await mgr._execute_action(pos, action)
 
                     if self.notifier:
                         action_str = "CLOSE" if action.close_all else f"REDUCE by {action.quantity}"
@@ -461,9 +557,9 @@ class WorkflowScheduler:
         """12:30 PM ET — review open positions + scan watchlist for new opportunities."""
         logger.info("Midday review starting")
 
-        # 1. Review all open positions
+        # 1. Review all open live positions
         try:
-            all_open = await self.db.get_open_positions()
+            all_open = await self.db.get_open_positions(account_type="live")
         except Exception:
             logger.exception("Failed to fetch open positions for midday review")
             all_open = []
@@ -480,16 +576,18 @@ class WorkflowScheduler:
         tickers = await self._get_watchlist_tickers()
         for ticker in tickers:
             if ticker not in by_ticker:
-                await self._run_thesis_for_ticker(ticker)
+                await self._run_thesis_for_ticker(ticker, mode="midday")
 
     async def _postmarket_position_review(self) -> None:
-        """4:30 PM ET — end-of-day review of all open positions."""
+        """4:30 PM ET — end-of-day review of open positions + post-close analysis."""
         logger.info("Post-market position review starting")
+
+        # 1. Review open positions
         try:
-            all_open = await self.db.get_open_positions()
+            all_open = await self.db.get_open_positions(account_type="live")
         except Exception:
             logger.exception("Failed to fetch open positions for post-market review")
-            return
+            all_open = []
 
         by_ticker: dict[str, list[dict]] = {}
         for pos in all_open:
@@ -498,10 +596,23 @@ class WorkflowScheduler:
 
         if not by_ticker:
             logger.info("Post-market review: no open positions")
-            return
+        else:
+            for ticker, positions in by_ticker.items():
+                await self._run_position_review(ticker, positions)
 
-        for ticker, positions in by_ticker.items():
-            await self._run_position_review(ticker, positions)
+        # 2. Post-close retrospective for positions closed today
+        try:
+            closed_today = await self.db.get_positions_closed_today(account_type="live")
+        except Exception:
+            logger.exception("Failed to fetch positions closed today")
+            closed_today = []
+
+        if closed_today:
+            logger.info("Post-close retrospective: %d position(s) closed today", len(closed_today))
+            for pos in closed_today:
+                await self._run_post_close_review(pos)
+        else:
+            logger.info("Post-close retrospective: no positions closed today")
 
     async def _weekly_deep_dive(self) -> None:
         """Saturday deep dive — research all watchlist tickers."""
@@ -511,11 +622,11 @@ class WorkflowScheduler:
         for ticker in tickers:
             await self._run_thesis_for_ticker(ticker)
 
-    async def _run_thesis_for_ticker(self, ticker: str) -> None:
+    async def _run_thesis_for_ticker(self, ticker: str, mode: str = "premarket") -> None:
         """Run trade-thesis or position-review depending on open positions."""
-        # Check for open positions — route to position-review if found
+        # Check for open live positions — route to position-review if found
         try:
-            open_positions = await self.db.get_open_positions_for_ticker(ticker)
+            open_positions = await self.db.get_open_positions_for_ticker(ticker, account_type="live")
         except Exception:
             logger.warning("Failed to check positions for %s, falling back to trade-thesis", ticker)
             open_positions = []
@@ -534,7 +645,7 @@ class WorkflowScheduler:
         from schemas.thesis import Thesis
 
         workflow = get_workflow("trade-thesis")
-        initial_input = ResearchRequest(ticker=ticker)
+        initial_input = ResearchRequest(ticker=ticker, mode=mode)
 
         logger.info("Running trade-thesis for %s", ticker)
         try:
@@ -552,7 +663,7 @@ class WorkflowScheduler:
             research_output = result.step_outputs.get("research")
             if research_output is not None:
                 await self.db.save_research_summary(
-                    run_id=result.run_id, ticker=ticker, mode="premarket",
+                    run_id=result.run_id, ticker=ticker, mode=mode,
                     summary=research_output.model_dump(),
                     opportunity_score=research_output.opportunity_score,
                 )
@@ -768,7 +879,8 @@ class WorkflowScheduler:
 
             # Auto-execute review action
             action = review_output.recommended_action
-            if self._position_manager and action != "hold":
+            mgr = self._get_manager_for_position(pos)
+            if mgr and action != "hold":
                 # Defer "add" to market hours — LMT buys at stale premarket
                 # prices are risky.  Close/reduce use MKT and IB will queue.
                 now_et = _dt.datetime.now(ET)
@@ -786,7 +898,7 @@ class WorkflowScheduler:
                         fresh_pos = await self.db.get_position_by_id(position_id)
                         if fresh_pos and fresh_pos.get("status") == "open":
                             pos_obj = _OP(**fresh_pos)
-                            exec_status, exec_qty, exec_pnl = await self._position_manager.execute_review(
+                            exec_status, exec_qty, exec_pnl = await mgr.execute_review(
                                 review_output.model_dump(), pos_obj
                             )
                         else:
@@ -802,6 +914,95 @@ class WorkflowScheduler:
                     )
             else:
                 await self.db.update_review_execution(review_id, "skipped")
+
+    async def _run_post_close_review(self, pos: dict) -> None:
+        """Run a retrospective analysis on a position closed today."""
+        from agents.reviewer import ReviewerAgent
+        from openclaw.workflows import get_workflow
+        from schemas.research import ResearchRequest
+        from schemas.review import PositionReview
+
+        ticker = pos.get("ticker", "?")
+        position_id = pos.get("id")
+        logger.info("Running post-close review for %s (position #%s)", ticker, position_id)
+
+        # Check if we already did a post-close review for this position today
+        try:
+            existing = await self.db.get_recent_reviews(position_id, limit=1)
+            if existing and existing[0].get("review_type") == "postclose":
+                logger.info("Post-close review already exists for %s #%s — skipping", ticker, position_id)
+                return
+        except Exception:
+            pass
+
+        workflow = get_workflow("position-review")
+
+        reviewer = ReviewerAgent(llm=self.engine.llm, db=self.db)
+        reviewer.set_review_context(pos, post_close=True)
+        original_reviewer = self.engine.agents.get("reviewer")
+        self.engine.agents["reviewer"] = reviewer
+
+        initial_input = ResearchRequest(ticker=ticker, mode="postmarket")
+
+        try:
+            result = await self.engine.run(workflow, initial_input)
+        except Exception:
+            logger.exception("Post-close review workflow failed for %s #%s", ticker, position_id)
+            return
+        finally:
+            if original_reviewer is not None:
+                self.engine.agents["reviewer"] = original_reviewer
+
+        if result is None:
+            logger.info("Post-close review aborted for %s #%s", ticker, position_id)
+            return
+
+        # Save research summary
+        try:
+            research_output = result.step_outputs.get("research")
+            if research_output is not None:
+                await self.db.save_research_summary(
+                    run_id=result.run_id, ticker=ticker, mode="post_close_review",
+                    summary=research_output.model_dump(),
+                    opportunity_score=research_output.opportunity_score,
+                )
+        except Exception:
+            logger.warning("Failed to save research summary for %s post-close review", ticker, exc_info=True)
+
+        # Save review
+        review_output = result.step_outputs.get("review")
+        if not isinstance(review_output, PositionReview):
+            logger.info("No review output for post-close %s #%s", ticker, position_id)
+            return
+
+        try:
+            review_id = await self.db.save_position_review(
+                run_id=result.run_id,
+                position_id=position_id,
+                review_type="postclose",
+                review_data=review_output.model_dump(),
+            )
+            logger.info(
+                "Post-close review #%d saved for %s #%s: %s",
+                review_id, ticker, position_id, review_output.reasoning[:200],
+            )
+        except Exception:
+            logger.exception("Failed to save post-close review for %s #%s", ticker, position_id)
+            return
+
+        # Notify Discord
+        if self.notifier:
+            realized = pos.get("realized_pnl", "?")
+            msg = (
+                f"**Post-Close Review: {ticker}** (#{position_id})\n"
+                f"Realized P&L: ${realized}\n"
+                f"Thesis valid: {review_output.thesis_still_valid}\n"
+                f"Analysis: {review_output.reasoning[:400]}"
+            )
+            try:
+                await self.notifier.send(msg)
+            except Exception:
+                logger.warning("Failed to send post-close notification", exc_info=True)
 
     async def _get_watchlist_tickers(self) -> list[str]:
         """Get tickers from the watchlist."""

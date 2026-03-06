@@ -550,7 +550,7 @@ class DiscordBot:
             await channel.send("Database not connected.")
             return
 
-        positions = await self._db.get_open_positions()
+        positions = await self._db.get_open_positions(account_type="live")
         pending = await self._db.get_pending_recommendations()
         approved = await self._db.get_approved_recommendations()
 
@@ -647,9 +647,9 @@ class DiscordBot:
 
         ticker = args[0].upper()
 
-        # Check for open positions — route to position-review if found
+        # Check for open live positions — route to position-review if found
         try:
-            open_positions = await self._db.get_open_positions_for_ticker(ticker)
+            open_positions = await self._db.get_open_positions_for_ticker(ticker, account_type="live")
         except Exception:
             logger.warning("Failed to check positions for %s", ticker)
             open_positions = []
@@ -983,10 +983,10 @@ class DiscordBot:
             await channel.send("Database not connected.")
             return
 
-        positions = await self._db.get_open_positions()
-        exposure = await self._db.get_total_options_exposure()
-        realized_pnl = await self._db.get_total_realized_pnl()
-        closed_count = await self._db.get_closed_positions_count()
+        positions = await self._db.get_open_positions(account_type="live")
+        exposure = await self._db.get_total_options_exposure(account_type="live")
+        realized_pnl = await self._db.get_total_realized_pnl(account_type="live")
+        closed_count = await self._db.get_closed_positions_count(account_type="live")
 
         embed = discord.Embed(title="Portfolio Summary", color=discord.Color.blue())
 

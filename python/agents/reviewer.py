@@ -18,10 +18,12 @@ class ReviewerAgent(BaseAgent):
     def __init__(self, llm: LLMClient, db: Any = None):
         super().__init__(llm, db)
         self._position: dict | None = None
+        self._post_close: bool = False
 
-    def set_review_context(self, position: dict) -> None:
+    def set_review_context(self, position: dict, *, post_close: bool = False) -> None:
         """Stash position details before the workflow runs."""
         self._position = position
+        self._post_close = post_close
 
     @property
     def role(self) -> str:
@@ -34,7 +36,7 @@ class ReviewerAgent(BaseAgent):
 
     @property
     def prompt_file(self) -> str:
-        return "position_review.md"
+        return "post_close_review.md" if self._post_close else "position_review.md"
 
     async def gather_context(self, input_data: BaseModel) -> dict:
         """Pull position details, original thesis, and previous reviews from DB."""
@@ -63,14 +65,15 @@ class ReviewerAgent(BaseAgent):
 
         # Compute P&L percentage for the LLM
         cost_basis = pos.get("cost_basis")
-        unrealized = pos.get("unrealized_pnl")
+        is_closed = pos.get("status") == "closed"
+        pnl_value = pos.get("realized_pnl") if is_closed else pos.get("unrealized_pnl")
         pnl_pct_str = "N/A"
-        if cost_basis and unrealized:
+        if cost_basis and pnl_value:
             try:
                 cb = D(str(cost_basis))
-                ur = D(str(unrealized))
+                pv = D(str(pnl_value))
                 if cb:
-                    pnl_pct_str = f"{float(ur / cb * 100):+.1f}%"
+                    pnl_pct_str = f"{float(pv / cb * 100):+.1f}%"
             except Exception:
                 pass
 
@@ -80,23 +83,36 @@ class ReviewerAgent(BaseAgent):
         if orig_qty and orig_qty != qty:
             qty_display = f"{qty} (originally {orig_qty}, profit targets sold {orig_qty - qty})"
 
-        position_text = (
-            f"Position ID: {position_id} | Ticker: {pos.get('ticker')}\n"
-            f"**{pos.get('ticker')}** {pos.get('right', '?')} "
-            f"${pos.get('strike', '?')} exp {pos.get('expiry', '?')}\n"
-            f"  Qty: {qty_display} | "
-            f"Cost basis: ${pos.get('cost_basis', '?')} | "
-            f"Current price: ${pos.get('current_price', '?')} | "
-            f"Unrealized P&L: ${pos.get('unrealized_pnl', '?')} ({pnl_pct_str})"
-            f"{days_held_str}"
-        )
-        if pos.get("realized_pnl"):
-            try:
-                rp = float(pos["realized_pnl"])
-                if rp != 0:
-                    position_text += f"\n  Realized P&L (from partial closes): ${rp:+,.2f}"
-            except (ValueError, TypeError):
-                pass
+        if is_closed:
+            position_text = (
+                f"Position ID: {position_id} | Ticker: {pos.get('ticker')} | **CLOSED**\n"
+                f"**{pos.get('ticker')}** {pos.get('right', '?')} "
+                f"${pos.get('strike', '?')} exp {pos.get('expiry', '?')}\n"
+                f"  Qty: {qty_display} | "
+                f"Cost basis: ${pos.get('cost_basis', '?')} | "
+                f"Realized P&L: ${pos.get('realized_pnl', '?')} ({pnl_pct_str})"
+                f"{days_held_str}\n"
+                f"  Close reason: {pos.get('close_reason', '?')} | "
+                f"Closed at: {pos.get('closed_at', '?')}"
+            )
+        else:
+            position_text = (
+                f"Position ID: {position_id} | Ticker: {pos.get('ticker')}\n"
+                f"**{pos.get('ticker')}** {pos.get('right', '?')} "
+                f"${pos.get('strike', '?')} exp {pos.get('expiry', '?')}\n"
+                f"  Qty: {qty_display} | "
+                f"Cost basis: ${pos.get('cost_basis', '?')} | "
+                f"Current price: ${pos.get('current_price', '?')} | "
+                f"Unrealized P&L: ${pos.get('unrealized_pnl', '?')} ({pnl_pct_str})"
+                f"{days_held_str}"
+            )
+            if pos.get("realized_pnl"):
+                try:
+                    rp = float(pos["realized_pnl"])
+                    if rp != 0:
+                        position_text += f"\n  Realized P&L (from partial closes): ${rp:+,.2f}"
+                except (ValueError, TypeError):
+                    pass
 
         # Fetch original thesis
         original_thesis = "No linked thesis found."

@@ -30,12 +30,14 @@ class LLMClient:
         model: str = "claude-sonnet-4-5-20250929",
         api_key: str | None = None,
         max_tokens: int = 4096,
+        timeout: int | None = None,
     ):
         self.model = model
         self.max_tokens = max_tokens
         # Note: claude CLI uses its own OAuth session, not ANTHROPIC_API_KEY
         # The api_key parameter is kept for backwards compatibility but not used
         self.api_key = api_key
+        self.timeout = timeout or int(os.environ.get("CLAUDE_TIMEOUT", "300"))
 
     async def structured_output(
         self,
@@ -108,7 +110,7 @@ Your response must be parseable as JSON directly."""
                 input=full_prompt,
                 capture_output=True,
                 text=True,
-                timeout=120,
+                timeout=self.timeout,
                 cwd=Path.home(),
             )
 

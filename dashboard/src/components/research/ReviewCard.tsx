@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import Card from "@/components/ui/Card";
 import Badge from "@/components/ui/Badge";
 import { formatDate, formatDateTime } from "@/lib/utils";
@@ -12,6 +13,70 @@ const actionVariant = (a: string) => {
   return "neutral" as const;
 };
 
+/** Minimal markdown→HTML for review reasoning (headers, bold, lists, paragraphs). */
+function renderMarkdown(text: string) {
+  return text.split("\n\n").map((block, i) => {
+    const trimmed = block.trim();
+    if (!trimmed) return null;
+
+    // Headers
+    if (trimmed.startsWith("### ")) {
+      return (
+        <h4
+          key={i}
+          className="text-xs font-semibold text-text-primary mt-3 mb-1"
+        >
+          {trimmed.slice(4)}
+        </h4>
+      );
+    }
+    if (trimmed.startsWith("## ")) {
+      return (
+        <h3
+          key={i}
+          className="text-sm font-semibold text-text-primary mt-3 mb-1"
+        >
+          {trimmed.slice(3)}
+        </h3>
+      );
+    }
+
+    // Bullet list block
+    const lines = trimmed.split("\n");
+    if (lines.every((l) => l.trimStart().startsWith("- "))) {
+      return (
+        <ul key={i} className="list-disc list-inside space-y-0.5 text-xs text-text-secondary">
+          {lines.map((l, j) => (
+            <li key={j}>{formatInline(l.trimStart().slice(2))}</li>
+          ))}
+        </ul>
+      );
+    }
+
+    // Paragraph
+    return (
+      <p key={i} className="text-xs text-text-secondary mt-1">
+        {formatInline(trimmed)}
+      </p>
+    );
+  });
+}
+
+/** Handle **bold** inline formatting. */
+function formatInline(text: string) {
+  const parts = text.split(/(\*\*[^*]+\*\*)/g);
+  return parts.map((part, i) => {
+    if (part.startsWith("**") && part.endsWith("**")) {
+      return (
+        <strong key={i} className="text-text-primary font-medium">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    return part;
+  });
+}
+
 interface Props {
   review: TickerReview;
   expanded?: boolean;
@@ -20,16 +85,25 @@ interface Props {
 
 export default function ReviewCard({
   review,
-  expanded = false,
+  expanded: initialExpanded = false,
   showTicker = false,
 }: Props) {
+  const [expanded, setExpanded] = useState(initialExpanded);
+  const isPostClose = review.review_type === "postclose";
+
   return (
     <Card className="!p-3">
-      {/* Header */}
-      <div className="flex items-center justify-between">
+      {/* Header — clickable to toggle */}
+      <div
+        className="flex items-center justify-between cursor-pointer"
+        onClick={() => setExpanded((e) => !e)}
+      >
         <div className="flex items-center gap-2 flex-wrap">
           {showTicker && (
             <span className="text-sm font-bold">{review.ticker}</span>
+          )}
+          {isPostClose && (
+            <Badge label="POST-CLOSE" variant="accent" />
           )}
           <Badge
             label={review.recommended_action?.toUpperCase() || review.review_type}
@@ -45,18 +119,27 @@ export default function ReviewCard({
             {formatDate(review.expiry)} &middot; qty {review.quantity}
           </span>
         </div>
-        <span className="text-xs text-text-secondary whitespace-nowrap ml-2">
-          {formatDateTime(review.created_at)}
-        </span>
+        <div className="flex items-center gap-2">
+          <span className="text-xs text-text-secondary whitespace-nowrap">
+            {formatDateTime(review.created_at)}
+          </span>
+          <span className="text-xs text-text-secondary">
+            {expanded ? "▾" : "▸"}
+          </span>
+        </div>
       </div>
 
       {/* Reasoning */}
       {review.reasoning && (
-        <p
-          className={`text-xs text-text-secondary mt-1.5 ${expanded ? "" : "line-clamp-2"}`}
-        >
-          {review.reasoning}
-        </p>
+        <div className={`mt-1.5 ${expanded ? "" : "line-clamp-3"}`}>
+          {expanded ? (
+            renderMarkdown(review.reasoning)
+          ) : (
+            <p className="text-xs text-text-secondary line-clamp-3">
+              {review.reasoning}
+            </p>
+          )}
+        </div>
       )}
 
       {/* Execution status */}

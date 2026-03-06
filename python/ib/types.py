@@ -85,6 +85,7 @@ class OptionsPosition(BaseModel):
     realized_pnl: Decimal = Decimal("0")
     status: str = "open"
     ib_con_id: int | None = None
+    account_type: str = "paper"
     opened_at: _dt.datetime = Field(default_factory=lambda: _dt.datetime.now(_dt.UTC))
 
     def pnl_pct(self) -> Decimal:

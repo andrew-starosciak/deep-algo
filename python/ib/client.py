@@ -32,6 +32,10 @@ class IBClient:
         self._config = config or IBConfig()
         self._ib = None
 
+    def is_connected(self) -> bool:
+        """Check if the IB connection is alive."""
+        return self._ib is not None and self._ib.isConnected()
+
     def _require_connected(self):
         if self._ib is None:
             raise RuntimeError("IBClient is not connected. Call connect() first.")

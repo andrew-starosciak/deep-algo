@@ -189,14 +189,24 @@ class Database:
 
     # --- Positions ---
 
-    async def get_open_positions(self) -> list[dict]:
-        rows = await self.pool.fetch(
-            """
-            SELECT * FROM options_positions
-            WHERE status = 'open'
-            ORDER BY opened_at ASC
-            """
-        )
+    async def get_open_positions(self, account_type: str | None = None) -> list[dict]:
+        if account_type:
+            rows = await self.pool.fetch(
+                """
+                SELECT * FROM options_positions
+                WHERE status = 'open' AND account_type = $1
+                ORDER BY opened_at ASC
+                """,
+                account_type,
+            )
+        else:
+            rows = await self.pool.fetch(
+                """
+                SELECT * FROM options_positions
+                WHERE status = 'open'
+                ORDER BY opened_at ASC
+                """
+            )
         return [dict(r) for r in rows]
 
     async def insert_position(self, position: dict) -> int:
@@ -206,8 +216,8 @@ class Database:
             INSERT INTO options_positions
                 (recommendation_id, ticker, "right", strike, expiry,
                  quantity, original_quantity, avg_fill_price, current_price,
-                 cost_basis, unrealized_pnl, ib_con_id, status, opened_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'open', NOW())
+                 cost_basis, unrealized_pnl, ib_con_id, account_type, status, opened_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'open', NOW())
             RETURNING id
             """,
             position.get("recommendation_id"),
@@ -222,6 +232,7 @@ class Database:
             position["cost_basis"],
             position.get("unrealized_pnl", Decimal("0")),
             position.get("ib_con_id"),
+            position.get("account_type", "paper"),
         )
 
     async def update_position_price(
@@ -289,50 +300,85 @@ class Database:
             """
             UPDATE options_positions
             SET status = 'closed', close_reason = $2,
-                realized_pnl = realized_pnl + $3, closed_at = NOW()
-            WHERE id = $1
+                realized_pnl = $3, unrealized_pnl = 0,
+                closed_at = NOW()
+            WHERE id = $1 AND status = 'open'
             """,
             position_id,
             reason,
             realized_pnl,
         )
 
-    async def get_total_options_exposure(self) -> Decimal:
-        val = await self.pool.fetchval(
-            "SELECT COALESCE(SUM(cost_basis), 0) FROM options_positions WHERE status = 'open'"
-        )
+    async def get_total_options_exposure(self, account_type: str | None = None) -> Decimal:
+        if account_type:
+            val = await self.pool.fetchval(
+                "SELECT COALESCE(SUM(cost_basis), 0) FROM options_positions WHERE status = 'open' AND account_type = $1",
+                account_type,
+            )
+        else:
+            val = await self.pool.fetchval(
+                "SELECT COALESCE(SUM(cost_basis), 0) FROM options_positions WHERE status = 'open'"
+            )
         return Decimal(str(val))
 
     # --- Position sync ---
 
-    async def get_position_by_con_id(self, con_id: int) -> dict | None:
+    async def get_position_by_con_id(
+        self, con_id: int, account_type: str | None = None
+    ) -> dict | None:
         """Find an open position by IB contract ID."""
-        row = await self.pool.fetchrow(
-            """
-            SELECT * FROM options_positions
-            WHERE ib_con_id = $1 AND status = 'open'
-            """,
-            con_id,
-        )
+        if account_type:
+            row = await self.pool.fetchrow(
+                """
+                SELECT * FROM options_positions
+                WHERE ib_con_id = $1 AND status = 'open' AND account_type = $2
+                """,
+                con_id,
+                account_type,
+            )
+        else:
+            row = await self.pool.fetchrow(
+                """
+                SELECT * FROM options_positions
+                WHERE ib_con_id = $1 AND status = 'open'
+                """,
+                con_id,
+            )
         return dict(row) if row else None
 
     async def find_position_by_contract(
-        self, ticker: str, right: str, strike, expiry
+        self, ticker: str, right: str, strike, expiry, account_type: str | None = None
     ) -> dict | None:
         """Fallback: match by contract details when con_id not available."""
-        row = await self.pool.fetchrow(
-            """
-            SELECT * FROM options_positions
-            WHERE ticker = $1 AND "right" = $2 AND strike = $3 AND expiry = $4
-              AND status = 'open'
-            ORDER BY opened_at DESC
-            LIMIT 1
-            """,
-            ticker,
-            right,
-            float(strike),
-            expiry,
-        )
+        if account_type:
+            row = await self.pool.fetchrow(
+                """
+                SELECT * FROM options_positions
+                WHERE ticker = $1 AND "right" = $2 AND strike = $3 AND expiry = $4
+                  AND status = 'open' AND account_type = $5
+                ORDER BY opened_at DESC
+                LIMIT 1
+                """,
+                ticker,
+                right,
+                float(strike),
+                expiry,
+                account_type,
+            )
+        else:
+            row = await self.pool.fetchrow(
+                """
+                SELECT * FROM options_positions
+                WHERE ticker = $1 AND "right" = $2 AND strike = $3 AND expiry = $4
+                  AND status = 'open'
+                ORDER BY opened_at DESC
+                LIMIT 1
+                """,
+                ticker,
+                right,
+                float(strike),
+                expiry,
+            )
         return dict(row) if row else None
 
     async def update_position_con_id(self, position_id: int, con_id: int):
@@ -342,6 +388,53 @@ class Database:
             position_id,
             con_id,
         )
+
+    async def auto_link_position_to_thesis(self, position_id: int, ticker: str) -> int | None:
+        """Link an external position to the most recent approved/scored thesis.
+
+        Creates a synthetic trade_recommendations row (status='filled', auto_linked=true)
+        and updates the position's recommendation_id.  Returns the recommendation id or
+        None if no matching thesis exists.
+        """
+        thesis_id = await self.pool.fetchval(
+            """
+            SELECT id FROM theses
+            WHERE ticker = $1 AND status IN ('approved', 'scored')
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            ticker.upper(),
+        )
+        if thesis_id is None:
+            return None
+
+        # Create a synthetic recommendation linked to the thesis
+        rec_id = await self.pool.fetchval(
+            """
+            INSERT INTO trade_recommendations
+                (thesis_id, run_id, ticker, "right", strike, expiry,
+                 entry_price_low, entry_price_high, position_size_pct,
+                 position_size_usd, exit_targets, stop_loss, max_hold_days,
+                 status, auto_linked)
+            SELECT $1, t.run_id, p.ticker, p."right", p.strike, p.expiry,
+                   p.avg_fill_price, p.avg_fill_price, 0, 0,
+                   '[]', '', 30, 'filled', TRUE
+            FROM theses t, options_positions p
+            WHERE t.id = $1 AND p.id = $2
+            RETURNING id
+            """,
+            thesis_id,
+            position_id,
+        )
+
+        if rec_id:
+            await self.pool.execute(
+                "UPDATE options_positions SET recommendation_id = $2 WHERE id = $1",
+                position_id,
+                rec_id,
+            )
+
+        return rec_id
 
     # --- Recommendations (approval + status) ---
 
@@ -417,34 +510,82 @@ class Database:
         )
         return [dict(r) for r in rows]
 
-    async def get_total_realized_pnl(self) -> Decimal:
+    async def get_total_realized_pnl(self, account_type: str | None = None) -> Decimal:
         """Sum realized P&L across all closed positions."""
-        val = await self.pool.fetchval(
-            "SELECT COALESCE(SUM(realized_pnl), 0) FROM options_positions WHERE status = 'closed'"
-        )
+        if account_type:
+            val = await self.pool.fetchval(
+                "SELECT COALESCE(SUM(realized_pnl), 0) FROM options_positions WHERE status = 'closed' AND account_type = $1",
+                account_type,
+            )
+        else:
+            val = await self.pool.fetchval(
+                "SELECT COALESCE(SUM(realized_pnl), 0) FROM options_positions WHERE status = 'closed'"
+            )
         return Decimal(str(val))
 
-    async def get_total_realized_pnl_all(self) -> Decimal:
+    async def get_total_realized_pnl_all(self, account_type: str | None = None) -> Decimal:
         """Sum realized P&L across ALL positions (open + closed).
 
         Open positions can have realized P&L from partial closes (e.g. PT1 sell half).
         """
-        val = await self.pool.fetchval(
-            "SELECT COALESCE(SUM(realized_pnl), 0) FROM options_positions"
-        )
+        if account_type:
+            val = await self.pool.fetchval(
+                "SELECT COALESCE(SUM(realized_pnl), 0) FROM options_positions WHERE account_type = $1",
+                account_type,
+            )
+        else:
+            val = await self.pool.fetchval(
+                "SELECT COALESCE(SUM(realized_pnl), 0) FROM options_positions"
+            )
         return Decimal(str(val))
 
-    async def get_latest_equity(self) -> Decimal:
+    async def get_latest_equity(self, account_type: str | None = None) -> Decimal:
         """Get the most recent net liquidation value from equity snapshots."""
-        val = await self.pool.fetchval(
-            "SELECT net_liquidation FROM equity_snapshots ORDER BY timestamp DESC LIMIT 1"
-        )
+        if account_type:
+            val = await self.pool.fetchval(
+                "SELECT net_liquidation FROM equity_snapshots WHERE account_type = $1 ORDER BY timestamp DESC LIMIT 1",
+                account_type,
+            )
+        else:
+            val = await self.pool.fetchval(
+                "SELECT net_liquidation FROM equity_snapshots ORDER BY timestamp DESC LIMIT 1"
+            )
         return Decimal(str(val)) if val else Decimal("0")
 
-    async def get_closed_positions_count(self) -> int:
-        val = await self.pool.fetchval(
-            "SELECT COUNT(*) FROM options_positions WHERE status = 'closed'"
-        )
+    async def get_positions_closed_today(self, account_type: str | None = None) -> list[dict]:
+        """Get positions that were closed today (UTC)."""
+        if account_type:
+            rows = await self.pool.fetch(
+                """
+                SELECT * FROM options_positions
+                WHERE status = 'closed'
+                  AND closed_at >= CURRENT_DATE
+                  AND account_type = $1
+                ORDER BY closed_at DESC
+                """,
+                account_type,
+            )
+        else:
+            rows = await self.pool.fetch(
+                """
+                SELECT * FROM options_positions
+                WHERE status = 'closed'
+                  AND closed_at >= CURRENT_DATE
+                ORDER BY closed_at DESC
+                """
+            )
+        return [dict(r) for r in rows]
+
+    async def get_closed_positions_count(self, account_type: str | None = None) -> int:
+        if account_type:
+            val = await self.pool.fetchval(
+                "SELECT COUNT(*) FROM options_positions WHERE status = 'closed' AND account_type = $1",
+                account_type,
+            )
+        else:
+            val = await self.pool.fetchval(
+                "SELECT COUNT(*) FROM options_positions WHERE status = 'closed'"
+            )
         return int(val)
 
     # --- Recent workflow runs ---
@@ -536,47 +677,72 @@ class Database:
         total_realized_pnl: Decimal,
         open_positions_count: int,
         total_options_exposure: Decimal,
+        account_type: str = "paper",
     ):
         await self.pool.execute(
             """
             INSERT INTO equity_snapshots
                 (timestamp, net_liquidation, total_unrealized_pnl, total_realized_pnl,
-                 open_positions_count, total_options_exposure)
-            VALUES (NOW(), $1, $2, $3, $4, $5)
-            ON CONFLICT (timestamp) DO NOTHING
+                 open_positions_count, total_options_exposure, account_type)
+            VALUES (NOW(), $1, $2, $3, $4, $5, $6)
+            ON CONFLICT (timestamp, account_type) DO NOTHING
             """,
             net_liquidation,
             total_unrealized_pnl,
             total_realized_pnl,
             open_positions_count,
             total_options_exposure,
+            account_type,
         )
 
-    async def get_equity_history(self, days: int = 30) -> list[dict]:
-        rows = await self.pool.fetch(
-            """
-            SELECT timestamp, net_liquidation, total_unrealized_pnl,
-                   total_realized_pnl, open_positions_count, total_options_exposure
-            FROM equity_snapshots
-            WHERE timestamp > NOW() - make_interval(days => $1)
-            ORDER BY timestamp ASC
-            """,
-            days,
-        )
+    async def get_equity_history(self, days: int = 30, account_type: str | None = None) -> list[dict]:
+        if account_type:
+            rows = await self.pool.fetch(
+                """
+                SELECT timestamp, net_liquidation, total_unrealized_pnl,
+                       total_realized_pnl, open_positions_count, total_options_exposure,
+                       account_type
+                FROM equity_snapshots
+                WHERE timestamp > NOW() - make_interval(days => $1)
+                  AND account_type = $2
+                ORDER BY timestamp ASC
+                """,
+                days,
+                account_type,
+            )
+        else:
+            rows = await self.pool.fetch(
+                """
+                SELECT timestamp, net_liquidation, total_unrealized_pnl,
+                       total_realized_pnl, open_positions_count, total_options_exposure,
+                       account_type
+                FROM equity_snapshots
+                WHERE timestamp > NOW() - make_interval(days => $1)
+                ORDER BY timestamp ASC
+                """,
+                days,
+            )
         return [dict(r) for r in rows]
 
     # --- Dashboard queries ---
 
-    async def get_all_positions(self, status: str | None = None) -> list[dict]:
+    async def get_all_positions(self, status: str | None = None, account_type: str | None = None) -> list[dict]:
+        conditions = []
+        params: list = []
+        idx = 1
         if status:
-            rows = await self.pool.fetch(
-                "SELECT * FROM options_positions WHERE status = $1 ORDER BY opened_at DESC",
-                status,
-            )
-        else:
-            rows = await self.pool.fetch(
-                "SELECT * FROM options_positions ORDER BY opened_at DESC"
-            )
+            conditions.append(f"status = ${idx}")
+            params.append(status)
+            idx += 1
+        if account_type:
+            conditions.append(f"account_type = ${idx}")
+            params.append(account_type)
+            idx += 1
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        rows = await self.pool.fetch(
+            f"SELECT * FROM options_positions {where} ORDER BY opened_at DESC",
+            *params,
+        )
         return [dict(r) for r in rows]
 
     async def get_position_by_id(self, position_id: int) -> dict | None:
@@ -586,45 +752,70 @@ class Database:
         return dict(row) if row else None
 
     async def get_theses(
-        self, ticker: str | None = None, status: str | None = None, limit: int = 50
+        self,
+        ticker: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+        account_type: str | None = None,
     ) -> list[dict]:
         conditions = []
         params: list = []
         idx = 1
+        join = ""
 
         if ticker:
-            conditions.append(f"ticker = ${idx}")
+            conditions.append(f"t.ticker = ${idx}")
             params.append(ticker.upper())
             idx += 1
 
         if status:
-            conditions.append(f"status = ${idx}")
+            conditions.append(f"t.status = ${idx}")
             params.append(status)
+            idx += 1
+
+        if account_type:
+            # Exclude theses linked to positions of a *different* account type
+            join = "LEFT JOIN options_positions op ON op.id = t.outcome_position_id"
+            conditions.append(
+                f"(t.outcome_position_id IS NULL OR op.account_type = ${idx})"
+            )
+            params.append(account_type)
             idx += 1
 
         where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         params.append(limit)
 
         rows = await self.pool.fetch(
-            f"SELECT * FROM theses {where} ORDER BY created_at DESC LIMIT ${idx}",
+            f"SELECT t.* FROM theses t {join} {where} ORDER BY t.created_at DESC LIMIT ${idx}",
             *params,
         )
         return [dict(r) for r in rows]
 
-    async def get_all_recommendations(self, status: str | None = None) -> list[dict]:
+    async def get_all_recommendations(
+        self, status: str | None = None, account_type: str | None = None
+    ) -> list[dict]:
+        conditions: list[str] = []
+        params: list = []
+        idx = 1
+        join = ""
+
         if status and status != "all":
-            rows = await self.pool.fetch(
-                """
-                SELECT * FROM trade_recommendations
-                WHERE status = $1
-                ORDER BY created_at DESC
-                """,
-                status,
-            )
-        else:
-            rows = await self.pool.fetch(
-                "SELECT * FROM trade_recommendations ORDER BY created_at DESC"
-            )
+            conditions.append(f"r.status = ${idx}")
+            params.append(status)
+            idx += 1
+
+        if account_type:
+            # Only show recs that resulted in a position of this account type
+            join = "JOIN options_positions op ON op.recommendation_id = r.id"
+            conditions.append(f"op.account_type = ${idx}")
+            params.append(account_type)
+            idx += 1
+
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        rows = await self.pool.fetch(
+            f"SELECT r.* FROM trade_recommendations r {join} {where} ORDER BY r.created_at DESC",
+            *params,
+        )
         return [dict(r) for r in rows]
 
     # --- Thesis outcomes ---
@@ -684,16 +875,29 @@ class Database:
             position_id,
         )
 
-    async def get_open_positions_for_ticker(self, ticker: str) -> list[dict]:
+    async def get_open_positions_for_ticker(
+        self, ticker: str, account_type: str | None = None
+    ) -> list[dict]:
         """Get all open positions for a specific ticker."""
-        rows = await self.pool.fetch(
-            """
-            SELECT * FROM options_positions
-            WHERE ticker = $1 AND status = 'open'
-            ORDER BY opened_at ASC
-            """,
-            ticker.upper(),
-        )
+        if account_type:
+            rows = await self.pool.fetch(
+                """
+                SELECT * FROM options_positions
+                WHERE ticker = $1 AND status = 'open' AND account_type = $2
+                ORDER BY opened_at ASC
+                """,
+                ticker.upper(),
+                account_type,
+            )
+        else:
+            rows = await self.pool.fetch(
+                """
+                SELECT * FROM options_positions
+                WHERE ticker = $1 AND status = 'open'
+                ORDER BY opened_at ASC
+                """,
+                ticker.upper(),
+            )
         return [dict(r) for r in rows]
 
     async def save_position_review(
@@ -943,21 +1147,26 @@ class Database:
         return result
 
     async def get_reviews_by_ticker(
-        self, ticker: str | None = None, limit: int = 50
+        self, ticker: str | None = None, limit: int = 50, account_type: str | None = None
     ) -> list[dict]:
         """Fetch position reviews with position context (ticker, contract info, pnl).
 
         Joins position_reviews → options_positions and optionally LEFT JOINs
-        research_summaries for review research context.  Only returns reviews
-        for currently-open positions.
+        research_summaries for review research context.  Shows reviews for
+        open positions and post-close retrospectives for closed positions.
         """
-        conditions = ["p.status = 'open'"]
+        conditions = ["(p.status = 'open' OR pr.review_type = 'postclose')"]
         params: list = []
         idx = 1
 
         if ticker:
             conditions.append(f"p.ticker = ${idx}")
             params.append(ticker.upper())
+            idx += 1
+
+        if account_type:
+            conditions.append(f"p.account_type = ${idx}")
+            params.append(account_type)
             idx += 1
 
         where = "WHERE " + " AND ".join(conditions)

@@ -26,64 +26,84 @@ const defaults: SWRConfiguration = {
   },
 };
 
-export function usePortfolio() {
-  return useSWR<PortfolioOverview>("/api/portfolio", fetcher, {
-    ...defaults,
-    refreshInterval: REFRESH_MS,
-  });
-}
-
-export function usePortfolioHistory(days = 30) {
-  return useSWR<PortfolioHistory>(
-    `/api/portfolio/history?days=${days}`,
-    fetcher,
-    { ...defaults, refreshInterval: 60_000 }
-  );
-}
-
-export function usePositions(status = "open") {
-  return useSWR<{ count: number; positions: Position[] }>(
-    `/api/positions?status=${status}`,
+export function usePortfolio(account?: string) {
+  const params = new URLSearchParams();
+  if (account && account !== "all") params.set("account", account);
+  const qs = params.toString();
+  return useSWR<PortfolioOverview>(
+    `/api/portfolio${qs ? `?${qs}` : ""}`,
     fetcher,
     { ...defaults, refreshInterval: REFRESH_MS }
   );
 }
 
-export function useTheses(ticker?: string) {
-  const url = ticker ? `/api/theses?ticker=${ticker}` : "/api/theses";
+export function usePortfolioHistory(days = 30, account?: string) {
+  const params = new URLSearchParams({ days: String(days) });
+  if (account && account !== "all") params.set("account", account);
+  return useSWR<PortfolioHistory>(
+    `/api/portfolio/history?${params}`,
+    fetcher,
+    { ...defaults, refreshInterval: 60_000 }
+  );
+}
+
+export function usePositions(status = "open", account?: string) {
+  const params = new URLSearchParams({ status });
+  if (account && account !== "all") params.set("account", account);
+  return useSWR<{ count: number; positions: Position[] }>(
+    `/api/positions?${params}`,
+    fetcher,
+    { ...defaults, refreshInterval: REFRESH_MS }
+  );
+}
+
+export function useTheses(ticker?: string, account?: string) {
+  const params = new URLSearchParams();
+  if (ticker) params.set("ticker", ticker);
+  if (account && account !== "all") params.set("account", account);
+  const url = `/api/theses?${params}`;
   return useSWR<{ count: number; theses: Thesis[] }>(url, fetcher, {
     ...defaults,
     refreshInterval: 60_000,
   });
 }
 
-export function useTickerTheses(ticker: string) {
+export function useTickerTheses(ticker: string, account?: string) {
+  const params = new URLSearchParams();
+  if (account && account !== "all") params.set("account", account);
   return useSWR<{ ticker: string; count: number; theses: Thesis[] }>(
-    `/api/theses/${ticker}`,
+    `/api/theses/${ticker}?${params}`,
     fetcher,
     { ...defaults, refreshInterval: 60_000 }
   );
 }
 
-export function useReviews(ticker?: string) {
-  const url = ticker ? `/api/reviews?ticker=${ticker}` : "/api/reviews";
+export function useReviews(ticker?: string, account?: string) {
+  const params = new URLSearchParams();
+  if (ticker) params.set("ticker", ticker);
+  if (account && account !== "all") params.set("account", account);
+  const url = `/api/reviews?${params}`;
   return useSWR<{ count: number; reviews: TickerReview[] }>(url, fetcher, {
     ...defaults,
     refreshInterval: 60_000,
   });
 }
 
-export function useTickerReviews(ticker: string) {
+export function useTickerReviews(ticker: string, account?: string) {
+  const params = new URLSearchParams();
+  if (account && account !== "all") params.set("account", account);
   return useSWR<{ ticker: string; count: number; reviews: TickerReview[] }>(
-    `/api/reviews/${ticker}`,
+    `/api/reviews/${ticker}?${params}`,
     fetcher,
     { ...defaults, refreshInterval: 60_000 }
   );
 }
 
-export function useRecommendations(status = "all") {
+export function useRecommendations(status = "all", account?: string) {
+  const params = new URLSearchParams({ status });
+  if (account && account !== "all") params.set("account", account);
   return useSWR<{ count: number; recommendations: Recommendation[] }>(
-    `/api/recommendations?status=${status}`,
+    `/api/recommendations?${params}`,
     fetcher,
     { ...defaults, refreshInterval: REFRESH_MS }
   );

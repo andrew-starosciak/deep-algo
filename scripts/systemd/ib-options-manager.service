@@ -7,6 +7,8 @@ Type=simple
 User=ubuntu
 WorkingDirectory=/home/ubuntu/python
 EnvironmentFile=/home/ubuntu/.env
+# In dual mode the scheduler handles both paper+live position management internally.
+# This standalone service is only needed for single-account mode.
 ExecStart=/home/ubuntu/venv/bin/python -m openclaw --db-url ${DATABASE_URL} position-manager --mode paper
 Restart=always
 RestartSec=10

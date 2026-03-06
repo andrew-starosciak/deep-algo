@@ -564,8 +564,8 @@ _ec2_service_action() {
         gateway)
             case "$action" in
                 start) _start_gateway ;;
-                stop)  remote_ssh "docker rm -f ib-gateway 2>/dev/null || true"; info "IB Gateway stopped." ;;
-                restart) remote_ssh "docker rm -f ib-gateway 2>/dev/null || true"; _start_gateway ;;
+                stop)  remote_ssh "docker rm -f ib-gateway ib-gateway-paper ib-gateway-live 2>/dev/null || true"; info "IB Gateway stopped." ;;
+                restart) remote_ssh "docker rm -f ib-gateway ib-gateway-paper ib-gateway-live 2>/dev/null || true"; _start_gateway ;;
             esac
             ;;
         scheduler)
@@ -666,12 +666,9 @@ _start_gateway() {
     ibkr_password=$(grep "^IBKR_PASSWORD=" "$PROJECT_ROOT/.env" | cut -d= -f2-)
     ib_trading_mode=$(grep "^IB_TRADING_MODE=" "$PROJECT_ROOT/.env" | cut -d= -f2- || echo "paper")
 
-    remote_ssh "
-        docker rm -f ib-gateway 2>/dev/null || true
-        docker run -d --name ib-gateway \
+    local gw_common_args="\
             -e TWS_USERID='${ibkr_username}' \
             -e TWS_PASSWORD='${ibkr_password}' \
-            -e TRADING_MODE='${ib_trading_mode:-paper}' \
             -e TIME_ZONE=America/New_York \
             -e TWOFA_TIMEOUT_ACTION=restart \
             -e RELOGIN_AFTER_TWOFA_TIMEOUT=yes \
@@ -680,34 +677,104 @@ _start_gateway() {
             -e VNC_SERVER_PASSWORD=ibgateway \
             -e AUTO_RESTART_TIME='02:00 AM' \
             -e EXISTING_SESSION_DETECTED_ACTION=primaryoverride \
-            -p 127.0.0.1:4001:4003 \
-            -p 127.0.0.1:4002:4004 \
-            -p 127.0.0.1:5900:5900 \
             --ulimit nofile=10000:10000 \
             --restart unless-stopped \
-            --health-cmd=\"timeout 1 bash -c '</dev/tcp/0.0.0.0/4004' && echo up || exit 1\" \
-            --health-interval=10s \
-            --health-start-period=60s \
-            --health-retries=5 \
-            ghcr.io/gnzsnz/ib-gateway:latest
-    "
+            ghcr.io/gnzsnz/ib-gateway:latest"
 
-    info "IB Gateway starting... Check IBKR Mobile for 2FA!"
-    info "Waiting for health check..."
-    sleep 10
+    if [ "$ib_trading_mode" = "dual" ]; then
+        # Dual mode: two containers — paper (port 4002) + live (port 4001)
+        info "Starting DUAL gateway containers..."
 
-    for i in {1..12}; do
-        health_status=$(remote_ssh "docker inspect --format='{{.State.Health.Status}}' ib-gateway 2>/dev/null || echo none")
-        if [ "$health_status" = "healthy" ]; then
-            info "IB Gateway is healthy!"
-            break
-        elif [ "$health_status" = "unhealthy" ]; then
-            warn "IB Gateway health check failed."
-            break
+        remote_ssh "
+            docker rm -f ib-gateway-paper 2>/dev/null || true
+            docker run -d --name ib-gateway-paper \
+                -e TRADING_MODE=paper \
+                -p 127.0.0.1:4002:4004 \
+                -p 127.0.0.1:5900:5900 \
+                --health-cmd=\"timeout 1 bash -c '</dev/tcp/0.0.0.0/4004' && echo up || exit 1\" \
+                --health-interval=10s \
+                --health-start-period=60s \
+                --health-retries=5 \
+                $gw_common_args
+        "
+        info "Paper gateway starting on port 4002..."
+
+        remote_ssh "
+            docker rm -f ib-gateway-live 2>/dev/null || true
+            docker run -d --name ib-gateway-live \
+                -e TRADING_MODE=live \
+                -p 127.0.0.1:4001:4003 \
+                -p 127.0.0.1:5901:5900 \
+                --health-cmd=\"timeout 1 bash -c '</dev/tcp/0.0.0.0/4003' && echo up || exit 1\" \
+                --health-interval=10s \
+                --health-start-period=60s \
+                --health-retries=5 \
+                $gw_common_args
+        "
+        info "Live gateway starting on port 4001..."
+        info "Check IBKR Mobile for 2FA (live gateway)!"
+
+        # Also remove legacy single container
+        remote_ssh "docker rm -f ib-gateway 2>/dev/null || true"
+
+        info "Waiting for health checks..."
+        sleep 15
+
+        for container in ib-gateway-paper ib-gateway-live; do
+            for i in {1..12}; do
+                health_status=$(remote_ssh "docker inspect --format='{{.State.Health.Status}}' $container 2>/dev/null || echo none")
+                if [ "$health_status" = "healthy" ]; then
+                    info "$container is healthy!"
+                    break
+                elif [ "$health_status" = "unhealthy" ]; then
+                    warn "$container health check failed."
+                    break
+                fi
+                info "$container health: $health_status ($i/12)"
+                sleep 5
+            done
+        done
+    else
+        # Single mode: one container (paper or live)
+        local api_port health_port
+        if [ "$ib_trading_mode" = "live" ]; then
+            api_port="4001:4003"
+            health_port="4003"
+        else
+            api_port="4002:4004"
+            health_port="4004"
         fi
-        info "Health: $health_status ($i/12)"
-        sleep 5
-    done
+
+        remote_ssh "
+            docker rm -f ib-gateway ib-gateway-paper ib-gateway-live 2>/dev/null || true
+            docker run -d --name ib-gateway \
+                -e TRADING_MODE='${ib_trading_mode:-paper}' \
+                -p 127.0.0.1:${api_port} \
+                -p 127.0.0.1:5900:5900 \
+                --health-cmd=\"timeout 1 bash -c '</dev/tcp/0.0.0.0/${health_port}' && echo up || exit 1\" \
+                --health-interval=10s \
+                --health-start-period=60s \
+                --health-retries=5 \
+                $gw_common_args
+        "
+
+        info "IB Gateway ($ib_trading_mode) starting... Check IBKR Mobile for 2FA!"
+        info "Waiting for health check..."
+        sleep 10
+
+        for i in {1..12}; do
+            health_status=$(remote_ssh "docker inspect --format='{{.State.Health.Status}}' ib-gateway 2>/dev/null || echo none")
+            if [ "$health_status" = "healthy" ]; then
+                info "IB Gateway is healthy!"
+                break
+            elif [ "$health_status" = "unhealthy" ]; then
+                warn "IB Gateway health check failed."
+                break
+            fi
+            info "Health: $health_status ($i/12)"
+            sleep 5
+        done
+    fi
 }
 
 # =============================================================================

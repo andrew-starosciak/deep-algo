@@ -14,9 +14,9 @@ import {
   daysToExpiry,
 } from "@/lib/utils";
 
-export default function PositionsTable() {
-  const { data: openData } = usePositions("open");
-  const { data: closedData } = usePositions("closed");
+export default function PositionsTable({ account }: { account?: string }) {
+  const { data: openData } = usePositions("open", account);
+  const { data: closedData } = usePositions("closed", account);
   const { data: recsData } = useRecommendations();
 
   return (
@@ -198,7 +198,16 @@ function OpenPositionRows({ positions }: { positions: PositionItem[] }) {
                   className="border-t border-border/50 hover:bg-bg-hover cursor-pointer"
                   onClick={() => router.push(`/position?id=${p.id}`)}
                 >
-                  <td className="py-2 px-2 font-medium">{p.ticker}</td>
+                  <td className="py-2 px-2 font-medium">
+                    {p.ticker}
+                    {p.account_type && (
+                      <span className={`ml-1 text-[10px] font-normal ${
+                        p.account_type === "live" ? "text-profit" : "text-text-secondary"
+                      }`}>
+                        {p.account_type === "live" ? "L" : "P"}
+                      </span>
+                    )}
+                  </td>
                   <td className="py-2 px-2">
                     <Badge
                       label={p.right.toUpperCase()}
@@ -379,7 +388,16 @@ function ClosedPositionRows({ positions }: { positions: PositionItem[] }) {
                 className="border-t border-border/50 hover:bg-bg-hover cursor-pointer"
                 onClick={() => router.push(`/position?id=${p.id}`)}
               >
-                <td className="py-2 px-2 font-medium">{p.ticker}</td>
+                <td className="py-2 px-2 font-medium">
+                  {p.ticker}
+                  {p.account_type && (
+                    <span className={`ml-1 text-[10px] font-normal ${
+                      p.account_type === "live" ? "text-profit" : "text-text-secondary"
+                    }`}>
+                      {p.account_type === "live" ? "L" : "P"}
+                    </span>
+                  )}
+                </td>
                 <td className="py-2 px-2">
                   <Badge
                     label={p.right.toUpperCase()}

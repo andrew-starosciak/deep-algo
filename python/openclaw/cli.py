@@ -66,6 +66,10 @@ def main():
         "--poll-interval", type=int, default=30,
         help="Seconds between poll cycles (default: 30)",
     )
+    pm_parser.add_argument(
+        "--confirm-live", action="store_true",
+        help="Skip interactive live-mode confirmation (for systemd/headless use)",
+    )
 
     # status
     subparsers.add_parser("status", help="Show running/recent workflows")
@@ -104,8 +108,8 @@ def main():
     # scheduler
     sched_parser = subparsers.add_parser("scheduler", help="Start the cron scheduler daemon")
     sched_parser.add_argument(
-        "--mode", choices=["sim", "paper", "live"], default="sim",
-        help="sim=local shim, paper=IB paper(4002), live=IB live(4001) (default: sim)",
+        "--mode", choices=["sim", "paper", "live", "dual"], default="sim",
+        help="sim=local shim, paper=IB paper(4002), live=IB live(4001), dual=both (default: sim)",
     )
     sched_parser.add_argument(
         "--host", default="127.0.0.1",
@@ -122,6 +126,10 @@ def main():
     sched_parser.add_argument(
         "--auto-approve", action="store_true",
         help="Auto-approve recommendations (skip human review gate)",
+    )
+    sched_parser.add_argument(
+        "--confirm-live", action="store_true",
+        help="Skip interactive live-mode confirmation (for systemd/headless use)",
     )
 
     args = parser.parse_args()
@@ -451,7 +459,7 @@ def _build_ib_client(args):
     host = args.host
     port = _resolve_port(args)
 
-    if mode == "live":
+    if mode == "live" and not getattr(args, "confirm_live", False):
         _confirm_live_mode(port)
 
     label = "PAPER" if mode == "paper" else "LIVE"
@@ -647,18 +655,44 @@ async def _cmd_scheduler(args):
     from openclaw.scheduler import WorkflowScheduler
 
     db = await _init_db(args)
-    ib_client = _build_ib_client(args)
-    engine = await _init_engine(args, ib_client=ib_client)
     notifier = MultiNotifier()
-
     auto_approve = getattr(args, "auto_approve", False)
-    scheduler = WorkflowScheduler(
-        engine=engine, db=db, ib_client=ib_client, notifier=notifier,
-        auto_approve=auto_approve,
-    )
+
+    if args.mode == "dual":
+        from ib.client import IBClient, IBConfig
+
+        if not getattr(args, "confirm_live", False):
+            _confirm_live_mode(4001)
+
+        host = args.host
+        ib_paper = IBClient(config=IBConfig(host=host, port=4002, client_id=100))
+        ib_live = IBClient(config=IBConfig(host=host, port=4001, client_id=101))
+
+        # Use paper client for thesis workflows (contract selection, etc.)
+        engine = await _init_engine(args, ib_client=ib_paper)
+
+        scheduler = WorkflowScheduler(
+            engine=engine, db=db, notifier=notifier,
+            auto_approve=auto_approve,
+            ib_paper=ib_paper, ib_live=ib_live,
+        )
+
+        print("DUAL ACCOUNT mode:")
+        print(f"  Paper: {host}:4002 (client_id=100)")
+        print(f"  Live:  {host}:4001 (client_id=101)")
+    else:
+        ib_client = _build_ib_client(args)
+        engine = await _init_engine(args, ib_client=ib_client)
+
+        scheduler = WorkflowScheduler(
+            engine=engine, db=db, ib_client=ib_client, notifier=notifier,
+            auto_approve=auto_approve,
+            account_type=args.mode if args.mode in ("paper", "live") else "paper",
+        )
 
     print("Registered schedules:")
     print("  - 8:00 AM ET Mon-Fri: Pre-market research (trade-thesis for watchlist)")
+    print("  - 9:35 AM ET Mon-Fri: Post-open regime check")
     print("  - 12:30 PM ET Mon-Fri: Midday position check")
     print("  - 4:30 PM ET Mon-Fri: Post-market position check")
     print("  - 10:00 AM ET Saturday: Weekly deep dive")
