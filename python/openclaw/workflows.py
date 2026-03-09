@@ -10,7 +10,7 @@ from schemas.thesis import Thesis
 
 
 def trade_thesis_workflow() -> WorkflowDef:
-    """Research → Score thesis → Verify risk → Write recommendation."""
+    """Research → Score thesis → Critique → [Edge critique] → Verify risk."""
     return WorkflowDef(
         id="trade-thesis",
         name="Options Trade Thesis",
@@ -22,7 +22,8 @@ def trade_thesis_workflow() -> WorkflowDef:
                 output_schema=ResearchSummary,
                 validate=lambda r: r.opportunity_score >= 3,
                 max_retries=1,
-                on_fail=OnFail.ABORT,  # Not interesting → skip, don't escalate
+                on_fail=OnFail.ABORT,
+                model="claude-haiku-4-5-20251001",  # Data synthesis — cheap
             ),
             StepDef(
                 id="evaluate",
@@ -31,7 +32,8 @@ def trade_thesis_workflow() -> WorkflowDef:
                 output_schema=Thesis,
                 validate=lambda t: t.scores.overall >= 6.0,
                 max_retries=1,
-                on_fail=OnFail.ABORT,  # Doesn't meet threshold
+                on_fail=OnFail.ABORT,
+                model="claude-sonnet-4-5-20250929",  # Bull/bear debate + scoring
             ),
             StepDef(
                 id="critique",
@@ -40,7 +42,19 @@ def trade_thesis_workflow() -> WorkflowDef:
                 output_schema=Thesis,
                 validate=lambda t: t.scores.overall >= 6.0,
                 max_retries=0,
-                on_fail=OnFail.ABORT,  # Critic killed the thesis
+                on_fail=OnFail.ABORT,
+                model="claude-sonnet-4-5-20250929",  # Adversarial reasoning
+            ),
+            StepDef(
+                id="critique_deep",
+                agent="critic_edge",
+                input_schema=Thesis,
+                output_schema=Thesis,
+                validate=lambda t: t.scores.overall >= 6.0,
+                max_retries=0,
+                on_fail=OnFail.ABORT,
+                model="claude-sonnet-4-5-20250929",
+                condition=lambda t: hasattr(t, "scores") and t.scores.overall >= 7.5,
             ),
             StepDef(
                 id="verify",
@@ -49,7 +63,8 @@ def trade_thesis_workflow() -> WorkflowDef:
                 output_schema=RiskVerification,
                 validate=lambda r: r.approved and r.position_size_pct <= 2.0,
                 max_retries=1,
-                on_fail=OnFail.ESCALATE,  # Ping human
+                on_fail=OnFail.ESCALATE,
+                model="claude-haiku-4-5-20251001",  # Mostly deterministic rules
             ),
         ],
     )
@@ -69,6 +84,7 @@ def position_review_workflow() -> WorkflowDef:
                 validate=lambda r: True,  # Always pass — we want fresh data regardless
                 max_retries=1,
                 on_fail=OnFail.ABORT,
+                model="claude-haiku-4-5-20251001",  # Data synthesis — cheap
             ),
             StepDef(
                 id="review",
@@ -78,6 +94,7 @@ def position_review_workflow() -> WorkflowDef:
                 validate=lambda r: True,  # Always record the review
                 max_retries=1,
                 on_fail=OnFail.ESCALATE,
+                model="claude-sonnet-4-5-20250929",  # Decision tree + regime
             ),
         ],
     )

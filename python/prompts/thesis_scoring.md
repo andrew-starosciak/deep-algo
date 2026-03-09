@@ -10,6 +10,8 @@ You are evaluating a trade thesis for options trading. Score it rigorously.
 
 {system_feedback}
 
+{agent_reflections}
+
 ## Scoring Framework
 
 ### Pre-Scoring: Structured Debate

@@ -12,6 +12,7 @@ import type {
   ResearchMemoryStats,
   PositionResearch,
   TickerReview,
+  AgentReflection,
 } from "./types";
 
 const REFRESH_MS = 30_000;
@@ -144,4 +145,15 @@ export function useResearchMemory() {
     ...defaults,
     refreshInterval: 60_000,
   });
+}
+
+export function useAgentReflections(role?: string) {
+  const params = new URLSearchParams();
+  if (role) params.set("role", role);
+  const qs = params.toString();
+  return useSWR<{ count: number; reflections: AgentReflection[] }>(
+    `/api/agent-reflections${qs ? `?${qs}` : ""}`,
+    fetcher,
+    { ...defaults, refreshInterval: 60_000 }
+  );
 }

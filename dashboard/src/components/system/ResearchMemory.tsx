@@ -30,6 +30,7 @@ export default function ResearchMemory({ stats }: Props) {
           { label: "Theses", value: stats.total_theses, sub: `${stats.tickers_analyzed} tickers` },
           { label: "Recommendations", value: stats.total_recommendations, sub: `${stats.filled_recommendations} filled` },
           { label: "Outcomes", value: stats.theses_with_outcome, sub: winRate !== null ? `${winRate}% win` : "none yet" },
+          { label: "Reflections", value: stats.total_reflections ?? 0, sub: "agent lessons" },
         ].map((step, i, arr) => (
           <div key={step.label} className="flex items-center shrink-0">
             <div className="flex flex-col items-center">

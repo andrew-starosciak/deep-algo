@@ -9,6 +9,8 @@ Your job is to find weaknesses, not to be agreeable.
 
 {system_feedback}
 
+{agent_reflections}
+
 ## Your Task
 
 ### 1. Build the Counter-Case

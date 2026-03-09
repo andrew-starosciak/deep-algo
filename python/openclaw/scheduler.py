@@ -76,7 +76,7 @@ def _classify_thesis_outcome(result) -> tuple[str, str | None]:
     step = result.abort_step or ""
     error = result.abort_error
 
-    if step in ("evaluate", "critique"):
+    if step in ("evaluate", "critique", "critique_deep"):
         return "filtered", error or f"Did not pass {step} gate"
     if step == "verify":
         return "rejected", error or "Risk verification failed"
@@ -671,7 +671,7 @@ class WorkflowScheduler:
             logger.warning("Failed to save research summary for %s", ticker, exc_info=True)
 
         # Save thesis regardless of outcome (filtered, rejected, or approved)
-        thesis = result.step_outputs.get("critique") or result.step_outputs.get("evaluate")
+        thesis = result.step_outputs.get("critique_deep") or result.step_outputs.get("critique") or result.step_outputs.get("evaluate")
         if isinstance(thesis, Thesis):
             status, reason = _classify_thesis_outcome(result)
             try:

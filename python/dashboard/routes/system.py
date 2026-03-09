@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 
 from dashboard.auth import verify_token
 from dashboard.serialization import serialize_row
@@ -40,14 +40,40 @@ async def research_memory(request: Request):
     db = request.app.state.db
     try:
         stats = await db.get_research_memory_stats()
-        return {k: str(v) if isinstance(v, Decimal) else v for k, v in stats.items()}
+        result = {k: str(v) if isinstance(v, Decimal) else v for k, v in stats.items()}
+        # Add reflection count
+        try:
+            result["total_reflections"] = await db.get_reflection_count()
+        except Exception:
+            result["total_reflections"] = 0
+        return result
     except Exception:
         return {
             "total_research": 0, "total_theses": 0, "theses_with_outcome": 0,
             "winning_theses": 0, "losing_theses": 0, "total_outcome_pnl": "0",
             "tickers_analyzed": 0, "total_recommendations": 0,
             "approved_recommendations": 0, "filled_recommendations": 0,
+            "total_reflections": 0,
         }
+
+
+@router.get("/agent-reflections")
+async def agent_reflections(
+    request: Request,
+    role: str | None = None,
+    limit: int = Query(default=30, le=200),
+):
+    db = request.app.state.db
+    try:
+        rows = await db.get_all_reflections(role=role, limit=limit)
+        return {
+            "count": len(rows),
+            "reflections": [serialize_row(r) for r in rows],
+        }
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception("Failed to fetch agent reflections")
+        return {"count": 0, "reflections": []}
 
 
 @router.get("/workflows")

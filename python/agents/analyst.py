@@ -34,9 +34,9 @@ class AnalystAgent(BaseAgent):
         """Fetch previous thesis history with outcomes for this ticker."""
         ticker = getattr(input_data, "ticker", None)
         if not ticker or not self.db:
-            return {"historical_context": "", "system_feedback": ""}
+            return {"historical_context": "", "system_feedback": "", "agent_reflections": ""}
 
-        ctx: dict[str, str] = {"historical_context": "", "system_feedback": ""}
+        ctx: dict[str, str] = {"historical_context": "", "system_feedback": "", "agent_reflections": ""}
 
         try:
             history = await self.db.get_thesis_history_with_outcomes(ticker, limit=5)
@@ -54,6 +54,14 @@ class AnalystAgent(BaseAgent):
                 ctx["system_feedback"] = await aggregator.build_analyst_feedback()
             except Exception:
                 logger.debug("Could not fetch system feedback", exc_info=True)
+
+        # Per-role reflections from past trades
+        try:
+            reflections = await self.db.get_agent_reflections("analyst", ticker=ticker, limit=5)
+            if reflections:
+                ctx["agent_reflections"] = self._format_reflections(reflections, "Analyst")
+        except Exception:
+            logger.debug("Could not fetch analyst reflections", exc_info=True)
 
         return ctx
 

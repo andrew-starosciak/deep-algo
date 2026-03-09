@@ -681,7 +681,7 @@ class DiscordBot:
                 return
 
             # Prefer critic-adjusted thesis over raw analyst thesis
-            thesis = result.step_outputs.get("critique") or result.step_outputs.get("evaluate")
+            thesis = result.step_outputs.get("critique_deep") or result.step_outputs.get("critique") or result.step_outputs.get("evaluate")
 
             # Save thesis regardless of outcome
             thesis_id = None

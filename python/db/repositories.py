@@ -64,12 +64,13 @@ class Database:
         output_data: dict | None,
         passed_gate: bool,
         duration_ms: int,
+        model_used: str | None = None,
     ):
         await self.pool.execute(
             """
             INSERT INTO workflow_step_logs
-                (run_id, step_id, agent, attempt, input, output, passed_gate, duration_ms)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                (run_id, step_id, agent, attempt, input, output, passed_gate, duration_ms, model_used)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             """,
             run_id,
             step_id,
@@ -79,6 +80,7 @@ class Database:
             json.dumps(output_data, default=str) if output_data else None,
             passed_gate,
             duration_ms,
+            model_used,
         )
 
     # --- Watchlist ---
@@ -610,15 +612,16 @@ class Database:
                 r.id, r.workflow_id, r.trigger, r.status,
                 r.started_at, r.completed_at,
                 s.step_id, s.agent, s.passed_gate, s.duration_ms AS step_duration_ms,
-                s.attempt,
+                s.attempt, s.model_used,
                 CASE
                     WHEN s.passed_gate = FALSE AND s.agent = 'risk_checker'
                     THEN s.output->>'rejection_reason'
                 END AS failure_reason
-            FROM workflow_runs r
+            FROM (SELECT * FROM workflow_runs ORDER BY started_at DESC LIMIT $1) r
             LEFT JOIN workflow_step_logs s ON s.run_id = r.id
             ORDER BY r.started_at DESC, s.id ASC
             """,
+            limit,
         )
         # Group rows by run id, preserving order
         from collections import OrderedDict
@@ -648,6 +651,7 @@ class Database:
                     "duration_ms": int(row["step_duration_ms"]) if row["step_duration_ms"] is not None else None,
                     "attempt": row["attempt"],
                     "failure_reason": row["failure_reason"],
+                    "model_used": row.get("model_used"),
                 })
 
         # Classify failed runs: "filtered" (low score) vs "rejected" (risk block)
@@ -658,7 +662,7 @@ class Database:
             failed_steps = [s for s in run["steps"] if not s["passed_gate"]]
             if any(s["agent"] == "risk_checker" for s in failed_steps):
                 run["fail_category"] = "rejected"
-            elif any(s["step_id"] in ("evaluate", "critique") for s in failed_steps):
+            elif any(s["step_id"] in ("evaluate", "critique", "critique_deep") for s in failed_steps):
                 run["fail_category"] = "filtered"
             else:
                 run["fail_category"] = "error"
@@ -1190,6 +1194,128 @@ class Database:
             *params,
         )
         return [dict(r) for r in rows]
+
+    # --- Agent reflections ---
+
+    async def save_agent_reflection(
+        self,
+        thesis_id: int,
+        agent_role: str,
+        reflection: str,
+        outcome_pnl: float,
+        outcome_direction: str,
+    ) -> int:
+        return await self.pool.fetchval(
+            """
+            INSERT INTO agent_reflections
+                (thesis_id, agent_role, reflection, outcome_pnl, outcome_direction)
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING id
+            """,
+            thesis_id,
+            agent_role,
+            reflection,
+            outcome_pnl,
+            outcome_direction,
+        )
+
+    async def get_agent_reflections(
+        self, agent_role: str, ticker: str | None = None, limit: int = 10
+    ) -> list[dict]:
+        """Get recent reflections for an agent role, optionally filtered by ticker."""
+        if ticker:
+            rows = await self.pool.fetch(
+                """
+                SELECT ar.*, t.ticker
+                FROM agent_reflections ar
+                JOIN theses t ON t.id = ar.thesis_id
+                WHERE ar.agent_role = $1 AND t.ticker = $2
+                ORDER BY ar.created_at DESC
+                LIMIT $3
+                """,
+                agent_role,
+                ticker.upper(),
+                limit,
+            )
+        else:
+            rows = await self.pool.fetch(
+                """
+                SELECT ar.*, t.ticker
+                FROM agent_reflections ar
+                JOIN theses t ON t.id = ar.thesis_id
+                WHERE ar.agent_role = $1
+                ORDER BY ar.created_at DESC
+                LIMIT $2
+                """,
+                agent_role,
+                limit,
+            )
+        return [dict(r) for r in rows]
+
+    async def get_all_reflections(self, role: str | None = None, limit: int = 30) -> list[dict]:
+        """Get recent reflections across all roles (dashboard endpoint)."""
+        if role:
+            rows = await self.pool.fetch(
+                """
+                SELECT ar.*, t.ticker
+                FROM agent_reflections ar
+                JOIN theses t ON t.id = ar.thesis_id
+                WHERE ar.agent_role = $1
+                ORDER BY ar.created_at DESC
+                LIMIT $2
+                """,
+                role,
+                limit,
+            )
+        else:
+            rows = await self.pool.fetch(
+                """
+                SELECT ar.*, t.ticker
+                FROM agent_reflections ar
+                JOIN theses t ON t.id = ar.thesis_id
+                ORDER BY ar.created_at DESC
+                LIMIT $1
+                """,
+                limit,
+            )
+        return [dict(r) for r in rows]
+
+    async def get_reflection_count(self) -> int:
+        """Get total number of agent reflections."""
+        val = await self.pool.fetchval("SELECT COUNT(*) FROM agent_reflections")
+        return int(val) if val else 0
+
+    async def has_reflections_for_thesis(self, thesis_id: int) -> bool:
+        val = await self.pool.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM agent_reflections WHERE thesis_id = $1)",
+            thesis_id,
+        )
+        return bool(val)
+
+    async def get_thesis_run_id(self, thesis_id: int) -> int | None:
+        """Get the workflow run_id for a thesis."""
+        return await self.pool.fetchval(
+            "SELECT run_id FROM theses WHERE id = $1", thesis_id
+        )
+
+    async def get_step_output(self, run_id: int, step_id: str) -> str | None:
+        """Get the output JSON string from a passing step log."""
+        row = await self.pool.fetchrow(
+            """
+            SELECT output FROM workflow_step_logs
+            WHERE run_id = $1 AND step_id = $2 AND passed_gate = TRUE
+            ORDER BY attempt DESC LIMIT 1
+            """,
+            run_id,
+            step_id,
+        )
+        if not row or not row["output"]:
+            return None
+        val = row["output"]
+        if isinstance(val, str):
+            return val
+        import json as _json
+        return _json.dumps(val, default=str)
 
     async def get_research_memory_stats(self) -> dict:
         """Get aggregate stats about the research memory / feedback loop."""

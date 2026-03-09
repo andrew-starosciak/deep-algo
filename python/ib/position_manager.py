@@ -9,6 +9,7 @@ from decimal import Decimal
 
 from ib.rules import check_allocation, check_profit_targets, check_stop_rules
 from ib.types import CloseReason, ManagerConfig, OptionsPosition, StopAction
+from openclaw.reflection import ReflectionGenerator
 from schemas.thesis import ContractSpec
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,7 @@ class PositionManager:
         self.notifier = notifier
         self.account_type = account_type
         self._log_prefix = f"[{account_type.upper()}]"
+        self._background_tasks: set[asyncio.Task] = set()
 
     async def run(self) -> None:
         """Run the service loop until cancelled."""
@@ -228,6 +230,7 @@ class PositionManager:
                                 thesis_id, realized_pnl=pnl,
                                 close_reason="external", position_id=db_pos["id"],
                             )
+                            self._spawn_reflection(thesis_id, float(pnl), "external")
                     except Exception:
                         logger.warning(
                             "%s Failed to update thesis outcome for position %d",
@@ -435,6 +438,9 @@ class PositionManager:
                             thesis_id, realized_pnl=total_realized,
                             close_reason=action.reason.value, position_id=pos.id,
                         )
+                        self._spawn_reflection(
+                            thesis_id, float(total_realized), action.reason.value
+                        )
                 except Exception:
                     logger.warning("Failed to update thesis outcome for position %d", pos.id)
             else:
@@ -460,6 +466,29 @@ class PositionManager:
         except Exception:
             logger.exception("Failed to execute %s on %s", action.reason.value, pos.ticker)
             raise
+
+    def _spawn_reflection(
+        self, thesis_id: int, pnl: float, close_reason: str
+    ) -> None:
+        """Fire-and-forget reflection generation with tracked task reference."""
+        task = asyncio.create_task(
+            self._generate_reflections(thesis_id, pnl, close_reason)
+        )
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _generate_reflections(
+        self, thesis_id: int, pnl: float, close_reason: str
+    ) -> None:
+        """Generate reflections. Must not break position management."""
+        try:
+            gen = ReflectionGenerator(self.db)
+            await gen.generate_reflections_for_thesis(thesis_id, pnl, close_reason)
+        except Exception:
+            logger.warning(
+                "Reflection generation failed for thesis %d (non-fatal)",
+                thesis_id, exc_info=True,
+            )
 
     async def execute_review(self, review: dict, pos: OptionsPosition) -> tuple[str, int, Decimal]:
         """Execute a position review action. Returns (status, quantity_sold, realized_pnl)."""

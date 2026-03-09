@@ -60,6 +60,7 @@ class MemoryDatabase:
         output_data: dict | None,
         passed_gate: bool,
         duration_ms: int,
+        model_used: str | None = None,
     ):
         self._step_counter += 1
         entry = {
@@ -70,6 +71,7 @@ class MemoryDatabase:
             "attempt": attempt,
             "passed_gate": passed_gate,
             "duration_ms": duration_ms,
+            "model_used": model_used,
         }
         self.step_logs.append(entry)
 
@@ -97,6 +99,31 @@ class MemoryDatabase:
         self, thesis_id: int, realized_pnl: Any, close_reason: str, position_id: int
     ):
         pass
+
+    async def save_agent_reflection(
+        self, thesis_id, agent_role, reflection, outcome_pnl, outcome_direction
+    ) -> int:
+        return 0
+
+    async def get_agent_reflections(
+        self, agent_role: str, ticker: str | None = None, limit: int = 10
+    ) -> list[dict]:
+        return []
+
+    async def has_reflections_for_thesis(self, thesis_id: int) -> bool:
+        return False
+
+    async def get_all_reflections(self, role: str | None = None, limit: int = 30) -> list[dict]:
+        return []
+
+    async def get_reflection_count(self) -> int:
+        return 0
+
+    async def get_thesis_run_id(self, thesis_id: int) -> int | None:
+        return None
+
+    async def get_step_output(self, run_id: int, step_id: str) -> str | None:
+        return None
 
     async def get_research_memory_stats(self) -> dict:
         return {

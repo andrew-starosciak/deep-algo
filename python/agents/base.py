@@ -45,6 +45,34 @@ class BaseAgent:
         """Override to fetch additional data from DB/APIs before LLM call."""
         return {}
 
+    @staticmethod
+    def _format_reflections(reflections: list[dict], role: str) -> str:
+        """Format agent reflections into a readable section for the prompt."""
+        if not reflections:
+            return ""
+        lines = [
+            f"## Lessons from Past Trades ({role})",
+            "",
+            "Review these reflections from your previous analyses. Apply the lessons learned.",
+            "",
+        ]
+        for r in reflections:
+            ticker = r.get("ticker", "?")
+            direction = r.get("outcome_direction", "?")
+            pnl = r.get("outcome_pnl")
+            pnl_str = f"${pnl:+.0f}" if pnl is not None else "?"
+            reflection = r.get("reflection", "")
+            # Try to extract key_lesson from JSON reflection
+            try:
+                import json
+                parsed = json.loads(reflection)
+                reflection = parsed.get("key_lesson", reflection)
+            except (json.JSONDecodeError, TypeError):
+                reflection = reflection[:300]
+            lines.append(f"- **{ticker}** ({direction}, {pnl_str}): {reflection}")
+            lines.append("")
+        return "\n".join(lines)
+
     async def execute(
         self,
         step_id: str,

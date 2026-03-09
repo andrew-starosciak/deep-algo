@@ -3,7 +3,7 @@
 import { useState } from "react";
 import Card from "@/components/ui/Card";
 import { formatDateTime } from "@/lib/utils";
-import type { WorkflowRunWithSteps, WorkflowStats } from "@/lib/types";
+import type { WorkflowRunWithSteps, WorkflowStats, WorkflowStep } from "@/lib/types";
 
 function StatusBadge({ status, failCategory }: { status: string; failCategory?: string | null }) {
   if (status === "failed" && failCategory === "filtered") {
@@ -42,13 +42,29 @@ function formatDuration(ms: number | null): string {
   return `${Math.floor(s / 60)}m ${s % 60}s`;
 }
 
-function StepBar({ step }: { step: { step_id: string; agent: string; passed_gate: boolean; duration_ms: number; attempt: number; failure_reason: string | null } }) {
+function modelShortName(model: string | null): string | null {
+  if (!model) return null;
+  if (model.includes("haiku")) return "haiku";
+  if (model.includes("sonnet")) return "sonnet";
+  if (model.includes("opus")) return "opus";
+  return model.split("-").pop() || model;
+}
+
+function StepBar({ step }: { step: WorkflowStep }) {
+  const model = modelShortName(step.model_used ?? null);
   return (
     <div>
       <div className="flex items-center gap-2 text-xs py-1">
         <span className={`w-3 h-3 rounded-full shrink-0 ${step.passed_gate ? "bg-profit" : "bg-loss"}`} />
         <span className="text-text-primary font-medium w-24 shrink-0">{step.step_id}</span>
         <span className="text-text-secondary w-24 shrink-0">{step.agent}</span>
+        {model && (
+          <span className={`text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
+            model === "sonnet" ? "bg-purple-500/20 text-purple-400" : "bg-blue-500/20 text-blue-400"
+          }`}>
+            {model}
+          </span>
+        )}
         <div className="flex-1 h-1.5 bg-bg-hover rounded-full overflow-hidden">
           <div
             className={`h-full rounded-full ${step.passed_gate ? "bg-profit/60" : "bg-loss/60"}`}

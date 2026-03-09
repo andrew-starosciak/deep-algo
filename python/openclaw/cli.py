@@ -154,6 +154,7 @@ async def _init_engine(args, ib_client=None):
     """Initialize the workflow engine with agents and DB."""
     from agents.analyst import AnalystAgent
     from agents.critic import CriticAgent
+    from agents.critic_edge import EdgeCriticAgent
     from agents.researcher import ResearcherAgent
     from agents.reviewer import ReviewerAgent
     from agents.risk_checker import RiskCheckerAgent
@@ -181,6 +182,7 @@ async def _init_engine(args, ib_client=None):
     engine.register_agent("researcher", ResearcherAgent(llm=llm, db=db))
     engine.register_agent("analyst", AnalystAgent(llm=llm, db=db))
     engine.register_agent("critic", CriticAgent(llm=llm, db=db))
+    engine.register_agent("critic_edge", EdgeCriticAgent(llm=llm, db=db))
     engine.register_agent("risk_checker", RiskCheckerAgent(llm=llm, db=db, ib_client=ib_client))
     engine.register_agent("reviewer", ReviewerAgent(llm=llm, db=db))
 
@@ -280,7 +282,7 @@ async def _save_thesis_early(engine, result) -> int | None:
     """Save thesis to DB regardless of workflow outcome. Returns thesis_id or None."""
     from schemas.thesis import Thesis
 
-    thesis = result.step_outputs.get("critique") or result.step_outputs.get("evaluate")
+    thesis = result.step_outputs.get("critique_deep") or result.step_outputs.get("critique") or result.step_outputs.get("evaluate")
     if not isinstance(thesis, Thesis):
         return None
     if not hasattr(engine.db, "save_thesis"):
@@ -323,7 +325,7 @@ async def _maybe_save_recommendation(engine, result, args):
     from schemas.thesis import Thesis
 
     # Need both the thesis (with contract) and the risk verification (approved)
-    thesis = result.step_outputs.get("critique") or result.step_outputs.get("evaluate")
+    thesis = result.step_outputs.get("critique_deep") or result.step_outputs.get("critique") or result.step_outputs.get("evaluate")
     verification = result.step_outputs.get("verify")
 
     if not isinstance(thesis, Thesis) or not isinstance(verification, RiskVerification):
@@ -549,7 +551,7 @@ async def _cmd_run_all(args):
             pass
 
         # Save thesis regardless of outcome
-        thesis = result.step_outputs.get("critique") or result.step_outputs.get("evaluate")
+        thesis = result.step_outputs.get("critique_deep") or result.step_outputs.get("critique") or result.step_outputs.get("evaluate")
         thesis_id = None
         if isinstance(thesis, Thesis):
             from openclaw.scheduler import _classify_thesis_outcome

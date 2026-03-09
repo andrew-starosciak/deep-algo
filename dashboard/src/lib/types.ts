@@ -115,6 +115,7 @@ export interface WorkflowStep {
   duration_ms: number;
   attempt: number;
   failure_reason: string | null;
+  model_used: string | null;
 }
 
 export interface WorkflowRunWithSteps extends WorkflowRun {
@@ -188,4 +189,16 @@ export interface ResearchMemoryStats {
   total_recommendations: number;
   approved_recommendations: number;
   filled_recommendations: number;
+  total_reflections: number;
+}
+
+export interface AgentReflection {
+  id: number;
+  thesis_id: number;
+  agent_role: string;
+  reflection: string;
+  outcome_pnl: string | null;
+  outcome_direction: string | null;
+  ticker: string | null;
+  created_at: string;
 }

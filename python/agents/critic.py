@@ -28,14 +28,28 @@ class CriticAgent(BaseAgent):
         return "thesis_critique.md"
 
     async def gather_context(self, input_data: BaseModel) -> dict:
-        """Inject cross-ticker system feedback so critic knows historical patterns."""
-        if not self.db or not hasattr(self.db, "pool"):
-            return {"system_feedback": ""}
-        try:
-            from db.feedback import FeedbackAggregator
+        """Inject cross-ticker system feedback and reflections."""
+        ctx: dict[str, str] = {"system_feedback": "", "agent_reflections": ""}
 
-            aggregator = FeedbackAggregator(self.db.pool)
-            return {"system_feedback": await aggregator.build_analyst_feedback()}
+        if not self.db:
+            return ctx
+
+        if hasattr(self.db, "pool"):
+            try:
+                from db.feedback import FeedbackAggregator
+
+                aggregator = FeedbackAggregator(self.db.pool)
+                ctx["system_feedback"] = await aggregator.build_analyst_feedback()
+            except Exception:
+                logger.debug("Could not fetch system feedback for critic", exc_info=True)
+
+        # Per-role reflections from past trades
+        ticker = getattr(input_data, "ticker", None)
+        try:
+            reflections = await self.db.get_agent_reflections("critic", ticker=ticker, limit=5)
+            if reflections:
+                ctx["agent_reflections"] = self._format_reflections(reflections, "Critic")
         except Exception:
-            logger.debug("Could not fetch system feedback for critic", exc_info=True)
-            return {"system_feedback": ""}
+            logger.debug("Could not fetch critic reflections", exc_info=True)
+
+        return ctx

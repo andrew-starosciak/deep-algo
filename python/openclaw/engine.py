@@ -37,6 +37,8 @@ class StepDef:
     validate: Callable[[BaseModel], bool]
     max_retries: int = 2
     on_fail: OnFail = OnFail.ESCALATE
+    model: str | None = None  # Per-step model override (e.g. claude-haiku-4-5-20251001)
+    condition: Callable[[BaseModel], bool] | None = None  # Skip step if False
 
 
 @dataclass
@@ -106,6 +108,11 @@ class WorkflowEngine:
         all_results: list[StepResult] = []
 
         for step in workflow.steps:
+            # Skip step if condition is not met
+            if step.condition is not None and not step.condition(context):
+                logger.info("Skipping step [%s]: condition not met", step.id)
+                continue
+
             agent = self.agents.get(step.agent)
             if agent is None:
                 raise ValueError(f"Agent '{step.agent}' not registered")
@@ -167,6 +174,33 @@ class WorkflowEngine:
         context: BaseModel,
     ) -> StepResult:
         """Execute a single step with retries."""
+        # Swap LLM instance for this step if model is overridden.
+        # We replace the entire llm object (not mutate .model) to avoid
+        # race conditions when multiple workflows run concurrently.
+        original_llm = None
+        if step.model and hasattr(agent, "llm"):
+            original_llm = agent.llm
+            agent.llm = LLMClient(model=step.model, timeout=original_llm.timeout)
+            logger.info("Step [%s]: using model %s", step.id, step.model)
+
+        # Determine which model is actually in use for logging
+        model_used = step.model or (agent.llm.model if hasattr(agent, "llm") else None)
+
+        try:
+            return await self._execute_step_inner(run_id, step, agent, context, model_used)
+        finally:
+            if original_llm is not None:
+                agent.llm = original_llm
+
+    async def _execute_step_inner(
+        self,
+        run_id: int,
+        step: StepDef,
+        agent: Any,
+        context: BaseModel,
+        model_used: str | None = None,
+    ) -> StepResult:
+        """Inner retry loop for step execution."""
         last_result = None
 
         for attempt in range(step.max_retries + 1):
@@ -214,6 +248,7 @@ class WorkflowEngine:
                 output_data=output.model_dump() if output else None,
                 passed_gate=passed,
                 duration_ms=duration_ms,
+                model_used=model_used,
             )
 
             if passed:

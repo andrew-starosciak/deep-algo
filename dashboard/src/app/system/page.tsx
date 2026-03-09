@@ -1,17 +1,19 @@
 "use client";
 
-import { useWorkflows, useSystemStatus, useResearchMemory } from "@/lib/hooks";
+import { useWorkflows, useSystemStatus, useResearchMemory, useAgentReflections } from "@/lib/hooks";
 import WorkflowPipeline from "@/components/system/WorkflowPipeline";
 import ScheduleTimeline from "@/components/system/ScheduleTimeline";
 import WorkflowRuns from "@/components/system/WorkflowRuns";
 import RulesCards from "@/components/system/RulesCards";
 import ServiceStatus from "@/components/system/ServiceStatus";
 import ResearchMemory from "@/components/system/ResearchMemory";
+import AgentReflections from "@/components/system/AgentReflections";
 
 export default function SystemPage() {
   const { data: workflows, isLoading, error } = useWorkflows();
   const { data: status } = useSystemStatus();
   const { data: memory } = useResearchMemory();
+  const { data: reflections } = useAgentReflections();
 
   if (error) {
     return (
@@ -34,6 +36,9 @@ export default function SystemPage() {
     <div className="flex flex-col gap-4">
       <WorkflowPipeline />
       {memory && <ResearchMemory stats={memory} />}
+      {reflections && reflections.reflections.length > 0 && (
+        <AgentReflections reflections={reflections.reflections} />
+      )}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <div className="lg:col-span-2">
           <WorkflowRuns runs={workflows.runs} stats={workflows.stats} />
