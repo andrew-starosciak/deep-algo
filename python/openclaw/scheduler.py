@@ -112,6 +112,16 @@ class WorkflowScheduler:
         self._cron_jobs: list[_CronJob] = []
         self._current_regime: dict | None = None  # Latest regime signal
 
+    @property
+    def _is_dual_mode(self) -> bool:
+        return bool(self.ib_paper or self.ib_live)
+
+    @property
+    def _primary_account_type(self) -> str:
+        if self._is_dual_mode:
+            return "live"
+        return self._single_account_type
+
     def _register_cron_jobs(self) -> None:
         """Register all scheduled jobs."""
         self._cron_jobs = [
@@ -205,10 +215,11 @@ class WorkflowScheduler:
 
         self._register_cron_jobs()
 
-        # Run position tick loop + cron loop as background tasks
+        # Run position tick loop + cron loop + trending OI loop as background tasks
         tick_task = asyncio.create_task(self._position_tick_loop())
         cron_task = asyncio.create_task(self._cron_loop())
-        logger.info("Scheduler + position manager started — waiting for triggers")
+        oi_task = asyncio.create_task(self._trending_oi_loop())
+        logger.info("Scheduler + position manager + trending OI started — waiting for triggers")
 
         try:
             await asyncio.Event().wait()
@@ -217,6 +228,7 @@ class WorkflowScheduler:
         finally:
             tick_task.cancel()
             cron_task.cancel()
+            oi_task.cancel()
             for acct_type, mgr in self._position_managers.items():
                 try:
                     await mgr.ib.disconnect()
@@ -226,6 +238,68 @@ class WorkflowScheduler:
             if self.ib_client and not self.ib_paper and not self.ib_live:
                 await self.ib_client.disconnect()
 
+    async def _collect_trending_oi(self) -> None:
+        """Collect trending OI snapshots for all watchlist tickers.
+
+        Runs during market hours to track intraday seller positioning changes.
+        Stores snapshots in DB for dashboard display and research pipeline use.
+        """
+        from research.trending_oi import compute_snapshot
+
+        tickers = await self._get_watchlist_tickers()
+        if not tickers:
+            return
+
+        logger.info("Collecting trending OI for %d tickers", len(tickers))
+
+        for ticker in tickers:
+            try:
+                snapshot = await compute_snapshot(ticker, db=self.db)
+                if snapshot:
+                    sentiment = snapshot.get("sentiment", "neutral")
+                    reversal = snapshot.get("reversal_detected", False)
+                    suffix = " [REVERSAL]" if reversal else ""
+                    logger.info(
+                        "Trending OI %s: %s%s (PCR=%.3f)",
+                        ticker, sentiment.upper(), suffix,
+                        snapshot.get("net_pcr", 0),
+                    )
+                else:
+                    logger.debug("No trending OI data for %s", ticker)
+            except Exception:
+                logger.warning("Trending OI collection failed for %s", ticker, exc_info=True)
+
+    async def _trending_oi_loop(self) -> None:
+        """Collect trending OI every 15 minutes during market hours.
+
+        Per the article: don't analyze before 9:45 AM (market needs time
+        to build meaningful OI). We start at 9:45 and run every 15 min
+        until market close at 4:00 PM ET.
+        """
+        OI_INTERVAL_SECS = 900  # 15 minutes
+
+        while True:
+            try:
+                now = _dt.datetime.now(ET)
+                # Only collect during market hours, after 9:45 AM
+                oi_start = now.replace(hour=9, minute=45, second=0, microsecond=0)
+                market_close = now.replace(hour=16, minute=0, second=0, microsecond=0)
+                is_weekday = now.weekday() < 5
+
+                if is_weekday and oi_start <= now <= market_close:
+                    await self._collect_trending_oi()
+                elif is_weekday and now < oi_start:
+                    wait_secs = (oi_start - now).total_seconds()
+                    logger.debug("Trending OI waiting until 9:45 AM ET (%.0fm)", wait_secs / 60)
+                    await asyncio.sleep(min(wait_secs, 300))
+                    continue
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Trending OI loop error")
+
+            await asyncio.sleep(OI_INTERVAL_SECS)
+
     async def _position_tick_loop(self) -> None:
         """Continuous position monitoring during market hours (every 30s)."""
         # Use first manager's poll interval (they should all match)
@@ -233,6 +307,31 @@ class WorkflowScheduler:
         poll_interval = first_mgr.config.poll_interval_secs if first_mgr else 30
 
         logger.info("Position tick loop started (every %ds during market hours)", poll_interval)
+
+        # Initial sync on startup — always run once regardless of market hours
+        # so positions are visible in dashboard even after-hours
+        for mgr in self._position_managers.values():
+            if mgr.account_type == "paper" and self._is_dual_mode:
+                continue
+            try:
+                logger.info("Initial position sync for %s account", mgr.account_type)
+                await mgr._tick()
+            except Exception:
+                logger.exception(
+                    "Initial position sync failed for %s account", mgr.account_type
+                )
+            # Also import completed trades (closed positions not in our DB)
+            try:
+                imported = await mgr.sync_completed_trades()
+                if imported:
+                    logger.info(
+                        "Imported %d completed trade(s) for %s account",
+                        imported, mgr.account_type,
+                    )
+            except Exception:
+                logger.exception(
+                    "Completed trades sync failed for %s account", mgr.account_type
+                )
 
         while True:
             try:
@@ -243,8 +342,8 @@ class WorkflowScheduler:
 
                 if is_weekday and market_open <= now <= market_close:
                     for mgr in self._position_managers.values():
-                        # Only tick live positions — skip paper account
-                        if mgr.account_type == "paper":
+                        # In dual mode, only tick live — paper is just for contract selection
+                        if mgr.account_type == "paper" and self._is_dual_mode:
                             continue
                         try:
                             await mgr._tick()
@@ -268,9 +367,9 @@ class WorkflowScheduler:
             await asyncio.sleep(poll_interval)
 
     async def _record_equity_snapshots(self) -> None:
-        """Record equity snapshots for live account only."""
+        """Record equity snapshots for the primary account."""
         for acct_type, mgr in self._position_managers.items():
-            if acct_type == "paper":
+            if acct_type == "paper" and self._is_dual_mode:
                 continue
             try:
                 account = await mgr.ib.account_summary()
@@ -360,10 +459,55 @@ class WorkflowScheduler:
                 )
                 await self.db.update_review_execution(review_id, "failed")
 
+    async def _sync_positions_from_ib(self, include_completed: bool = False) -> None:
+        """Sync all non-paper position managers with IB before workflow runs.
+
+        Without this, the DB may contain stale position data from the last
+        market-hours sync (4pm previous day).  Any positions opened/closed
+        via the IB phone app after hours would be invisible to the thesis
+        workflow, causing it to generate duplicate theses instead of reviews.
+        """
+        for mgr in self._position_managers.values():
+            if mgr.account_type == "paper" and self._is_dual_mode:
+                continue
+            try:
+                await mgr._sync_positions()
+                logger.info("Pre-workflow position sync done for %s", mgr.account_type)
+            except Exception:
+                logger.warning(
+                    "Pre-workflow position sync failed for %s", mgr.account_type,
+                    exc_info=True,
+                )
+            if include_completed:
+                try:
+                    imported = await mgr.sync_completed_trades()
+                    if imported:
+                        logger.info(
+                            "Imported %d completed trade(s) for %s",
+                            imported, mgr.account_type,
+                        )
+                except Exception:
+                    logger.warning(
+                        "Completed trades sync failed for %s", mgr.account_type,
+                        exc_info=True,
+                    )
+
     async def _premarket_research(self) -> None:
         """Run market regime check, then trade-thesis workflow for each ticker."""
         logger.info("Pre-market research starting")
+
+        # Sync positions from IB FIRST — catch any trades made after hours
+        # via the phone app.  Also import completed trades so closed positions
+        # don't generate new theses for the same ticker.
+        await self._sync_positions_from_ib(include_completed=True)
         tickers = await self._get_watchlist_tickers()
+
+        # Collect trending OI snapshots (pre-market OI from prior day close)
+        # This seeds the DB so the research pipeline has data for analysis
+        try:
+            await self._collect_trending_oi()
+        except Exception:
+            logger.warning("Pre-market trending OI collection failed", exc_info=True)
 
         # Run regime signal FIRST — this gates everything else
         await self._update_regime(tickers)
@@ -396,7 +540,7 @@ class WorkflowScheduler:
                 # Still run position reviews for open positions
                 for ticker in tickers:
                     try:
-                        open_positions = await self.db.get_open_positions_for_ticker(ticker, account_type="live")
+                        open_positions = await self.db.get_open_positions_for_ticker(ticker, account_type=self._primary_account_type)
                         if open_positions:
                             await self._run_position_review(ticker, open_positions)
                     except Exception:
@@ -432,7 +576,7 @@ class WorkflowScheduler:
             return
 
         try:
-            all_open = await self.db.get_open_positions(account_type="live")
+            all_open = await self.db.get_open_positions(account_type=self._primary_account_type)
         except Exception:
             logger.exception("Failed to fetch positions for regime overrides")
             return
@@ -557,9 +701,12 @@ class WorkflowScheduler:
         """12:30 PM ET — review open positions + scan watchlist for new opportunities."""
         logger.info("Midday review starting")
 
+        # Sync positions from IB before reviewing
+        await self._sync_positions_from_ib()
+
         # 1. Review all open live positions
         try:
-            all_open = await self.db.get_open_positions(account_type="live")
+            all_open = await self.db.get_open_positions(account_type=self._primary_account_type)
         except Exception:
             logger.exception("Failed to fetch open positions for midday review")
             all_open = []
@@ -582,9 +729,12 @@ class WorkflowScheduler:
         """4:30 PM ET — end-of-day review of open positions + post-close analysis."""
         logger.info("Post-market position review starting")
 
+        # Sync positions from IB (catches intraday trades + completed trades)
+        await self._sync_positions_from_ib(include_completed=True)
+
         # 1. Review open positions
         try:
-            all_open = await self.db.get_open_positions(account_type="live")
+            all_open = await self.db.get_open_positions(account_type=self._primary_account_type)
         except Exception:
             logger.exception("Failed to fetch open positions for post-market review")
             all_open = []
@@ -602,7 +752,7 @@ class WorkflowScheduler:
 
         # 2. Post-close retrospective for positions closed today
         try:
-            closed_today = await self.db.get_positions_closed_today(account_type="live")
+            closed_today = await self.db.get_positions_closed_today(account_type=self._primary_account_type)
         except Exception:
             logger.exception("Failed to fetch positions closed today")
             closed_today = []
@@ -617,6 +767,10 @@ class WorkflowScheduler:
     async def _weekly_deep_dive(self) -> None:
         """Saturday deep dive — research all watchlist tickers."""
         logger.info("Weekly deep dive starting")
+
+        # Sync positions before generating theses
+        await self._sync_positions_from_ib(include_completed=True)
+
         tickers = await self._get_watchlist_tickers()
 
         for ticker in tickers:
@@ -626,7 +780,7 @@ class WorkflowScheduler:
         """Run trade-thesis or position-review depending on open positions."""
         # Check for open live positions — route to position-review if found
         try:
-            open_positions = await self.db.get_open_positions_for_ticker(ticker, account_type="live")
+            open_positions = await self.db.get_open_positions_for_ticker(ticker, account_type=self._primary_account_type)
         except Exception:
             logger.warning("Failed to check positions for %s, falling back to trade-thesis", ticker)
             open_positions = []
@@ -638,6 +792,28 @@ class WorkflowScheduler:
             )
             await self._run_position_review(ticker, open_positions)
             return
+
+        # Before generating a new thesis, run post-close retro for any
+        # positions on this ticker that closed today but haven't been reviewed.
+        # This ensures the system learns from the closed trade before moving on.
+        try:
+            closed_today = await self.db.get_positions_closed_today(account_type=self._primary_account_type)
+            closed_for_ticker = [p for p in closed_today if p.get("ticker") == ticker]
+            for pos in closed_for_ticker:
+                position_id = pos.get("id")
+                try:
+                    reviews = await self.db.get_recent_reviews(position_id, limit=1)
+                    has_postclose = reviews and reviews[0].get("review_type") == "postclose"
+                except Exception:
+                    has_postclose = False
+                if not has_postclose:
+                    logger.info(
+                        "Running post-close retro for %s #%s before new thesis",
+                        ticker, position_id,
+                    )
+                    await self._run_post_close_review(pos)
+        except Exception:
+            logger.warning("Failed to check closed positions for %s", ticker, exc_info=True)
 
         from openclaw.workflows import get_workflow
         from schemas.research import ResearchRequest
