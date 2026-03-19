@@ -37,6 +37,14 @@ def main():
         "--equity", type=float, default=None,
         help="Account equity for position sizing (queries IB if omitted)",
     )
+    run_parser.add_argument(
+        "--direction", choices=["bullish", "bearish"],
+        help="Force thesis direction (for re-evaluating existing positions)",
+    )
+    run_parser.add_argument(
+        "--skip-verify", action="store_true",
+        help="Skip risk verification step (for re-evaluating existing positions)",
+    )
 
     # research <ticker> — quick research without full workflow
     research_parser = subparsers.add_parser("research", help="Run research pipeline only")
@@ -69,6 +77,10 @@ def main():
     pm_parser.add_argument(
         "--confirm-live", action="store_true",
         help="Skip interactive live-mode confirmation (for systemd/headless use)",
+    )
+    pm_parser.add_argument(
+        "--sync-only", action="store_true",
+        help="Only sync positions from IB — no rule checks, no order execution",
     )
 
     # status
@@ -210,7 +222,7 @@ async def _dispatch(args):
     elif args.command == "position-manager":
         await _cmd_position_manager(args)
     elif args.command == "status":
-        print("Status: not yet connected to database")
+        await _cmd_status(args)
     elif args.command == "watchlist":
         await _cmd_watchlist(args)
     elif args.command == "run-all":
@@ -225,6 +237,15 @@ async def _cmd_run(args):
     from schemas.research import ResearchRequest
 
     workflow = get_workflow(args.workflow)
+
+    skip_verify = getattr(args, "skip_verify", False)
+    if skip_verify:
+        # Re-evaluation mode: skip risk check, relax scoring gates
+        workflow.steps = [s for s in workflow.steps if s.id != "verify"]
+        for step in workflow.steps:
+            if step.id in ("evaluate", "critique", "critique_deep"):
+                step.validate = lambda t: t.scores.overall >= 1.0
+
     engine = await _init_engine(args)
 
     # Build initial input based on workflow type
@@ -232,7 +253,11 @@ async def _cmd_run(args):
         if not args.ticker:
             print("Error: --ticker required for trade-thesis workflow")
             sys.exit(1)
-        initial_input = ResearchRequest(ticker=args.ticker.upper())
+        direction = getattr(args, "direction", None)
+        initial_input = ResearchRequest(
+            ticker=args.ticker.upper(),
+            direction_hint=direction,
+        )
     else:
         print(f"Error: No input builder for workflow '{args.workflow}'")
         sys.exit(1)
@@ -372,6 +397,40 @@ async def _maybe_save_recommendation(engine, result, args):
         logger.exception("Failed to save recommendation")
 
 
+async def _cmd_status(args):
+    """Show current portfolio status from the database."""
+    db_url = getattr(args, "db_url", None)
+    if not db_url:
+        print("No database connection — use --db-url")
+        return
+
+    from db.repositories import Database
+
+    db = await Database.connect(db_url)
+    try:
+        positions = await db.get_open_positions()
+        pending = await db.get_pending_recommendations()
+
+        open_count = len(positions)
+        total_exposure = sum(
+            abs(float(p.get("cost_basis", 0))) for p in positions
+        )
+        total_pnl = sum(
+            float(p.get("unrealized_pnl", 0)) for p in positions
+        )
+
+        print(f"\n{'='*50}")
+        print("  OpenClaw Status")
+        print(f"{'='*50}")
+        print(f"  Open positions:          {open_count}")
+        print(f"  Total exposure:          ${total_exposure:,.2f}")
+        print(f"  Unrealized P&L:          ${total_pnl:+,.2f}")
+        print(f"  Pending recommendations: {len(pending)}")
+        print()
+    finally:
+        await db.close()
+
+
 async def _cmd_research(args):
     """Run just the research pipeline for a ticker (no LLM, no workflow)."""
     from research.pipeline import ResearchPipeline
@@ -480,7 +539,11 @@ async def _cmd_position_manager(args):
     config = ManagerConfig(poll_interval_secs=args.poll_interval)
     ib_client = _build_ib_client(args)
 
-    manager = PositionManager(db=db, ib_client=ib_client, config=config, notifier=notifier)
+    manager = PositionManager(
+        db=db, ib_client=ib_client, config=config, notifier=notifier,
+        account_type=args.mode if args.mode != "sim" else "paper",
+        sync_only=getattr(args, "sync_only", False),
+    )
 
     try:
         await manager.run()
@@ -689,7 +752,7 @@ async def _cmd_scheduler(args):
         scheduler = WorkflowScheduler(
             engine=engine, db=db, ib_client=ib_client, notifier=notifier,
             auto_approve=auto_approve,
-            account_type=args.mode if args.mode in ("paper", "live") else "paper",
+            account_type=args.mode if args.mode in ("paper", "live", "sim") else "paper",
         )
 
     print("Registered schedules:")

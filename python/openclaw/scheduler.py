@@ -157,9 +157,7 @@ class WorkflowScheduler:
             await asyncio.sleep(30)
 
     async def start(self) -> None:
-        """Start Discord, connect IB, then run cron + position loop."""
-        from ib.position_manager import PositionManager
-
+        """Start Discord, connect IB (if not sim), then run cron loops."""
         # Start Discord bot FIRST — ib_async conflicts with discord.py
         # if IB connects before the Discord event loop is running.
         if self.notifier:
@@ -167,75 +165,83 @@ class WorkflowScheduler:
                 db=self.db, engine=self.engine, auto_approve=self.auto_approve,
             )
             await self.notifier.start()
-            logger.info("Discord bot started, now connecting to IB...")
+            logger.info("Discord bot started")
 
-        # Dual-account mode: connect both gateways
-        if self.ib_paper or self.ib_live:
-            connect_tasks = []
-            if self.ib_paper:
-                connect_tasks.append(("paper", self.ib_paper))
-            if self.ib_live:
-                connect_tasks.append(("live", self.ib_live))
+        is_sim = self._single_account_type == "sim"
 
-            results = await asyncio.gather(
-                *[client.connect() for _, client in connect_tasks],
-                return_exceptions=True,
-            )
-            for (acct_type, client), result in zip(connect_tasks, results):
-                if isinstance(result, Exception):
-                    logger.error(
-                        "%s gateway failed to connect: %s", acct_type.upper(), result
-                    )
-                else:
-                    logger.info("%s gateway connected", acct_type.upper())
-                    mgr = PositionManager(
-                        db=self.db, ib_client=client, notifier=self.notifier,
-                        account_type=acct_type,
-                    )
-                    self._position_managers[acct_type] = mgr
+        if not is_sim:
+            from ib.position_manager import PositionManager
 
-            # Set legacy ref to paper manager for backward compat
-            self._position_manager = self._position_managers.get("paper")
-            # Also set ib_client to paper for thesis workflows (contract selection, etc.)
-            self.ib_client = self.ib_paper or self.ib_live
-        else:
-            # Single-account mode (backward compat)
-            await self.ib_client.connect()
-            acct = self._single_account_type
-            mgr = PositionManager(
-                db=self.db, ib_client=self.ib_client, notifier=self.notifier,
-                account_type=acct,
-            )
-            self._position_manager = mgr
-            self._position_managers[acct] = mgr
+            # Dual-account mode: connect both gateways
+            if self.ib_paper or self.ib_live:
+                connect_tasks = []
+                if self.ib_paper:
+                    connect_tasks.append(("paper", self.ib_paper))
+                if self.ib_live:
+                    connect_tasks.append(("live", self.ib_live))
 
-        # Wire position manager into Discord bot (after IB is connected)
-        if self.notifier:
-            self.notifier.set_context(position_manager=self._position_manager)
+                results = await asyncio.gather(
+                    *[client.connect() for _, client in connect_tasks],
+                    return_exceptions=True,
+                )
+                for (acct_type, client), result in zip(connect_tasks, results):
+                    if isinstance(result, Exception):
+                        logger.error(
+                            "%s gateway failed to connect: %s", acct_type.upper(), result
+                        )
+                    else:
+                        logger.info("%s gateway connected", acct_type.upper())
+                        mgr = PositionManager(
+                            db=self.db, ib_client=client, notifier=self.notifier,
+                            account_type=acct_type,
+                        )
+                        self._position_managers[acct_type] = mgr
+
+                # Set legacy ref to paper manager for backward compat
+                self._position_manager = self._position_managers.get("paper")
+                # Also set ib_client to paper for thesis workflows (contract selection, etc.)
+                self.ib_client = self.ib_paper or self.ib_live
+            else:
+                # Single-account mode (backward compat)
+                await self.ib_client.connect()
+                acct = self._single_account_type
+                mgr = PositionManager(
+                    db=self.db, ib_client=self.ib_client, notifier=self.notifier,
+                    account_type=acct,
+                )
+                self._position_manager = mgr
+                self._position_managers[acct] = mgr
+
+            # Wire position manager into Discord bot (after IB is connected)
+            if self.notifier:
+                self.notifier.set_context(position_manager=self._position_manager)
 
         self._register_cron_jobs()
 
-        # Run position tick loop + cron loop + trending OI loop as background tasks
-        tick_task = asyncio.create_task(self._position_tick_loop())
+        # Background tasks: cron + trending OI always, position tick only if IB connected
+        tasks = []
+        if self._position_managers:
+            tasks.append(asyncio.create_task(self._position_tick_loop()))
         cron_task = asyncio.create_task(self._cron_loop())
         oi_task = asyncio.create_task(self._trending_oi_loop())
-        logger.info("Scheduler + position manager + trending OI started — waiting for triggers")
+        tasks.extend([cron_task, oi_task])
+
+        mode_label = "SIM (no IB)" if is_sim else f"{self._single_account_type.upper()}"
+        logger.info("Scheduler started [%s] — waiting for triggers", mode_label)
 
         try:
             await asyncio.Event().wait()
         except (KeyboardInterrupt, asyncio.CancelledError):
             logger.info("Scheduler shutting down")
         finally:
-            tick_task.cancel()
-            cron_task.cancel()
-            oi_task.cancel()
+            for t in tasks:
+                t.cancel()
             for acct_type, mgr in self._position_managers.items():
                 try:
                     await mgr.ib.disconnect()
                 except Exception:
                     logger.warning("Failed to disconnect %s gateway", acct_type)
-            # Disconnect legacy single client if not already handled
-            if self.ib_client and not self.ib_paper and not self.ib_live:
+            if self.ib_client and not self.ib_paper and not self.ib_live and not is_sim:
                 await self.ib_client.disconnect()
 
     async def _collect_trending_oi(self) -> None:
