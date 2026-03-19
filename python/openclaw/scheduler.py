@@ -401,6 +401,9 @@ class WorkflowScheduler:
         """Return the PositionManager for a position's account_type."""
         acct = pos.get("account_type", "paper")
         mgr = self._position_managers.get(acct)
+        if mgr is None and not self._is_dual_mode and self._position_managers:
+            # Single-mode: use the only available manager regardless of stored account_type
+            mgr = next(iter(self._position_managers.values()))
         if mgr is None:
             logger.warning(
                 "No manager for account_type=%s (position #%s) — falling back",
