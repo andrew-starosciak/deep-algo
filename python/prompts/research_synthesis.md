@@ -29,7 +29,7 @@ Based on the raw data above, produce a comprehensive research summary:
 
 5. **Macro Context**: How does the current macro environment affect this ticker?
 
-6. **IV Assessment**: Is implied volatility cheap or expensive relative to historical? (IV rank: 0-30 = cheap, 30-70 = fair, 70-100 = expensive)
+6. **IV Assessment**: Extract the IV Rank percentage from the TECHNICALS section (look for "IV Rank: XX.X%") and set the `iv_rank` field to that exact numeric value. Then assess: 0-30 = cheap, 30-70 = fair, 70-100 = expensive. If the technicals show "IV Rank: 16.6%", set `iv_rank` to 16.6.
 
 6b. **Entry Timing Assessment**: Is NOW the right time to enter?
    - **Distance from MAs**: Is price near the 20/50-day MA (potential support/entry) or extended far above?

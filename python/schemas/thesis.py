@@ -2,7 +2,7 @@
 
 import datetime as _dt
 from decimal import Decimal
-from typing import Literal, Optional
+from typing import ClassVar, Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -20,19 +20,33 @@ class ThesisScore(BaseModel):
     timing_edge: int = Field(default=5, ge=1, le=10, description="1-10: Is NOW the right entry point?")
     risk_reward_ratio: float = Field(ge=0.0, description="Expected gain / max loss")
     overall: float = Field(default=0.0, description="Weighted composite score")
+    weights_used: dict[str, float] = Field(default_factory=dict, description="Weights used for overall score (for auditability)")
+
+    # Default weights — used when no feedback-derived weights are available
+    DEFAULT_WEIGHTS: ClassVar[dict[str, float]] = {
+        "information_edge": 0.20,
+        "volatility_pricing": 0.15,
+        "technical_alignment": 0.15,
+        "catalyst_clarity": 0.20,
+        "options_positioning": 0.15,
+        "timing_edge": 0.15,
+    }
 
     @model_validator(mode="after")
     def compute_overall(self):
-        """Weighted: info 20%, vol 15%, tech 15%, catalyst 20%, options 15%, timing 15%."""
+        """Weighted composite score. Uses custom weights if set, else defaults."""
+        w = self.weights_used if self.weights_used else self.DEFAULT_WEIGHTS
         self.overall = round(
-            self.information_edge * 0.20
-            + self.volatility_pricing * 0.15
-            + self.technical_alignment * 0.15
-            + self.catalyst_clarity * 0.20
-            + self.options_positioning * 0.15
-            + self.timing_edge * 0.15,
+            self.information_edge * w.get("information_edge", 0.20)
+            + self.volatility_pricing * w.get("volatility_pricing", 0.15)
+            + self.technical_alignment * w.get("technical_alignment", 0.15)
+            + self.catalyst_clarity * w.get("catalyst_clarity", 0.20)
+            + self.options_positioning * w.get("options_positioning", 0.15)
+            + self.timing_edge * w.get("timing_edge", 0.15),
             2,
         )
+        if not self.weights_used:
+            self.weights_used = dict(self.DEFAULT_WEIGHTS)
         return self
 
 
@@ -76,6 +90,10 @@ class Thesis(BaseModel):
     catalyst_timeline_days: int = Field(
         default=30,
         description="Days until catalyst fires",
+    )
+    atr_multiple: float = Field(
+        default=0.0,
+        description="Expected move / ATR — higher is better (>1.5 suggests enough edge vs theta)",
     )
     analyst_reasoning: Optional[str] = Field(
         default=None,

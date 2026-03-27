@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import datetime as _dt
 from decimal import Decimal
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 
@@ -131,6 +131,8 @@ def mock_ib():
         available_funds=Decimal("200000"),
     )
     ib.portfolio.return_value = []
+    # is_connected is a sync method on the real IBClient — must not be async
+    ib.is_connected = Mock(return_value=True)
     return ib
 
 
@@ -891,21 +893,89 @@ async def test_review_hold_is_noop(manager, mock_db, mock_ib):
 
 
 @pytest.mark.asyncio
-async def test_review_roll_sends_warning(mock_db, mock_ib, config):
-    """Roll action sends Discord warning and returns skipped."""
+async def test_review_roll_closes_and_reopens(mock_db, mock_ib, config):
+    """Roll action closes the old position and opens a new one at further expiry."""
     notifier = AsyncMock()
     mgr = PositionManager(db=mock_db, ib_client=mock_ib, config=config, notifier=notifier)
 
-    pos = _make_pos_obj()
+    pos = _make_pos_obj(ticker="TSLA", quantity=2, avg_fill_price=Decimal("9.00"))
     review = {"recommended_action": "roll"}
+
+    # Close fill (SELL old)
+    close_fill = Fill(
+        order_id=10, symbol="TSLA", side="SELL", quantity=2,
+        avg_fill_price=Decimal("8.50"), commission=Decimal("1.30"),
+        filled_at=_dt.datetime.now(_dt.UTC),
+    )
+    # Open fill (BUY new)
+    open_fill = Fill(
+        order_id=11, symbol="TSLA", side="BUY", quantity=2,
+        avg_fill_price=Decimal("10.00"), commission=Decimal("1.30"),
+        filled_at=_dt.datetime.now(_dt.UTC),
+        con_id=99999,
+    )
+    mock_ib.place_order.side_effect = [close_fill, open_fill]
+
+    # Stock price for OTM calc and contract selection
+    mock_ib.get_stock_price.return_value = Decimal("250")
+
+    # Option chain and quote for new contract
+    mock_ib.get_option_chain.return_value = {
+        "expirations": [_dt.date.today() + _dt.timedelta(days=60)],
+        "strikes": [245.0, 250.0, 255.0, 260.0],
+    }
+    mock_ib.get_option_quote.return_value = _make_quote(Decimal("10.00"))
+
+    mock_db.get_recommendation.return_value = None
 
     status, qty, pnl = await mgr.execute_review(review, pos)
 
-    assert status == "skipped"
-    assert qty == 0
-    mock_ib.place_order.assert_not_awaited()
-    notifier.send.assert_awaited_once()
-    assert "roll" in notifier.send.await_args[0][0].lower()
+    assert status == "success"
+    assert qty == 2  # closed 2 contracts from old position
+
+    # Two place_order calls: SELL (close), then BUY (new)
+    assert mock_ib.place_order.await_count == 2
+    sell_call, buy_call = mock_ib.place_order.await_args_list
+    assert sell_call.kwargs["side"] == "SELL"
+    assert buy_call.kwargs["side"] == "BUY"
+
+    # Old position closed, new position inserted
+    mock_db.close_position.assert_awaited_once()
+    mock_db.insert_position.assert_awaited_once()
+    new_pos = mock_db.insert_position.await_args[0][0]
+    assert new_pos["ticker"] == "TSLA"
+
+    # Discord notified about the roll
+    notifier.send.assert_awaited()
+    roll_msgs = [c[0][0] for c in notifier.send.await_args_list]
+    assert any("Roll" in m for m in roll_msgs)
+
+
+@pytest.mark.asyncio
+async def test_review_roll_no_contract_found(mock_db, mock_ib, config):
+    """Roll closes old position but fails to find new contract — returns failed."""
+    notifier = AsyncMock()
+    mgr = PositionManager(db=mock_db, ib_client=mock_ib, config=config, notifier=notifier)
+
+    pos = _make_pos_obj(ticker="TSLA", quantity=1, avg_fill_price=Decimal("9.00"))
+    review = {"recommended_action": "roll"}
+
+    # Close fill
+    mock_ib.place_order.return_value = Fill(
+        order_id=10, symbol="TSLA", side="SELL", quantity=1,
+        avg_fill_price=Decimal("8.50"), commission=Decimal("0.65"),
+        filled_at=_dt.datetime.now(_dt.UTC),
+    )
+
+    mock_ib.get_stock_price.return_value = Decimal("250")
+    mock_ib.get_option_chain.return_value = {"expirations": [], "strikes": []}
+    mock_db.get_recommendation.return_value = None
+
+    status, qty, pnl = await mgr.execute_review(review, pos)
+
+    assert status == "failed"
+    # Old position was still closed
+    mock_db.close_position.assert_awaited_once()
 
 
 @pytest.mark.asyncio

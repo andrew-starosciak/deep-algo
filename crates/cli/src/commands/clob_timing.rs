@@ -163,6 +163,12 @@ pub struct ClobTimingArgs {
     /// regime filters to take the trend trade.
     #[arg(long)]
     pub trend_following: bool,
+
+    /// Max consecutive all-DOWN 5-min windows before suppressing mean-reversion override.
+    /// When the streak reaches this threshold, UP trades during BEARISH macro are blocked.
+    /// Set to 0 to disable the streak guard entirely.
+    #[arg(long, default_value = "4")]
+    pub mean_reversion_max_streak: u32,
 }
 
 impl ClobTimingArgs {
@@ -268,6 +274,7 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
         regime_filter = %regime_filter,
         regime_lookback = args.regime_lookback,
         trend_following = args.trend_following,
+        mean_reversion_max_streak = args.mean_reversion_max_streak,
         "Starting CLOB timing strategy"
     );
 
@@ -290,6 +297,7 @@ pub async fn run(args: ClobTimingArgs) -> Result<()> {
         regime_filter,
         regime_lookback: args.regime_lookback,
         trend_following: args.trend_following,
+        mean_reversion_max_streak: args.mean_reversion_max_streak,
     };
 
     // Build executor config

@@ -129,6 +129,10 @@ class Database:
         status: str = "approved",
         rejection_reason: str | None = None,
     ) -> int:
+        # Merge top-level atr_multiple into scores JSONB for dashboard display
+        scores = dict(thesis["scores"])
+        if "atr_multiple" not in scores and thesis.get("atr_multiple"):
+            scores["atr_multiple"] = thesis["atr_multiple"]
         return await self.pool.fetchval(
             """
             INSERT INTO theses
@@ -144,7 +148,7 @@ class Database:
             thesis["direction"],
             thesis["thesis_text"],
             json.dumps(thesis.get("catalyst"), default=str),
-            json.dumps(thesis["scores"], default=str),
+            json.dumps(scores, default=str),
             json.dumps(thesis.get("supporting_evidence", []), default=str),
             json.dumps(thesis.get("risks", []), default=str),
             thesis["scores"]["overall"],
@@ -391,22 +395,111 @@ class Database:
             con_id,
         )
 
+    async def find_position_by_con_id(
+        self, con_id: int, account_type: str | None = None,
+    ) -> dict | None:
+        """Find any position (open or closed) by IB con_id."""
+        if account_type:
+            row = await self.pool.fetchrow(
+                """
+                SELECT * FROM options_positions
+                WHERE ib_con_id = $1 AND account_type = $2
+                ORDER BY opened_at DESC
+                LIMIT 1
+                """,
+                con_id,
+                account_type,
+            )
+        else:
+            row = await self.pool.fetchrow(
+                """
+                SELECT * FROM options_positions
+                WHERE ib_con_id = $1
+                ORDER BY opened_at DESC
+                LIMIT 1
+                """,
+                con_id,
+            )
+        return dict(row) if row else None
+
+    async def update_position_timestamps(
+        self, position_id: int, opened_at=None, closed_at=None,
+    ):
+        """Update opened_at and/or closed_at to actual trade times."""
+        if opened_at and closed_at:
+            await self.pool.execute(
+                "UPDATE options_positions SET opened_at = $2, closed_at = $3 WHERE id = $1",
+                position_id, opened_at, closed_at,
+            )
+        elif opened_at:
+            await self.pool.execute(
+                "UPDATE options_positions SET opened_at = $2 WHERE id = $1",
+                position_id, opened_at,
+            )
+        elif closed_at:
+            await self.pool.execute(
+                "UPDATE options_positions SET closed_at = $2 WHERE id = $1",
+                position_id, closed_at,
+            )
+
     async def auto_link_position_to_thesis(self, position_id: int, ticker: str) -> int | None:
-        """Link an external position to the most recent approved/scored thesis.
+        """Link an external position to the most recent matching thesis.
+
+        Prefers approved/scored theses, but falls back to any thesis for this
+        ticker created in the last 24 hours (covers manually-traded filtered
+        theses). Also matches direction: puts → bearish, calls → bullish.
 
         Creates a synthetic trade_recommendations row (status='filled', auto_linked=true)
         and updates the position's recommendation_id.  Returns the recommendation id or
         None if no matching thesis exists.
         """
+        # Get the position's right to infer direction
+        pos_right = await self.pool.fetchval(
+            'SELECT "right" FROM options_positions WHERE id = $1', position_id,
+        )
+        # put → bearish, call → bullish
+        direction_match = "bearish" if pos_right == "put" else "bullish"
+
+        # Try 1: Most recent approved/scored thesis matching direction
         thesis_id = await self.pool.fetchval(
             """
             SELECT id FROM theses
             WHERE ticker = $1 AND status IN ('approved', 'scored')
+              AND direction = $2
             ORDER BY created_at DESC
             LIMIT 1
             """,
             ticker.upper(),
+            direction_match,
         )
+
+        # Try 2: Any thesis in last 24h matching direction (covers filtered theses)
+        if thesis_id is None:
+            thesis_id = await self.pool.fetchval(
+                """
+                SELECT id FROM theses
+                WHERE ticker = $1
+                  AND direction = $2
+                  AND created_at > NOW() - INTERVAL '24 hours'
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                ticker.upper(),
+                direction_match,
+            )
+
+        # Try 3: Any thesis at all for this ticker (original fallback)
+        if thesis_id is None:
+            thesis_id = await self.pool.fetchval(
+                """
+                SELECT id FROM theses
+                WHERE ticker = $1 AND status IN ('approved', 'scored')
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                ticker.upper(),
+            )
+
         if thesis_id is None:
             return None
 
@@ -790,7 +883,11 @@ class Database:
         params.append(limit)
 
         rows = await self.pool.fetch(
-            f"SELECT t.* FROM theses t {join} {where} ORDER BY t.created_at DESC LIMIT ${idx}",
+            f"""SELECT t.*, rs.summary AS research_summary
+            FROM theses t
+            LEFT JOIN research_summaries rs ON rs.run_id = t.run_id
+            {join} {where}
+            ORDER BY t.created_at DESC LIMIT ${idx}""",
             *params,
         )
         return [dict(r) for r in rows]
@@ -1316,6 +1413,103 @@ class Database:
             return val
         import json as _json
         return _json.dumps(val, default=str)
+
+    # --- Trending OI ---
+
+    async def save_trending_oi_snapshot(self, snapshot: dict):
+        """Persist a trending OI snapshot to the trending_oi_snapshots table."""
+        import datetime as _dt
+
+        expiry = snapshot["expiry"]
+        if isinstance(expiry, str):
+            expiry = _dt.date.fromisoformat(expiry)
+
+        await self.pool.execute(
+            """
+            INSERT INTO trending_oi_snapshots
+                (timestamp, ticker, expiry, underlying_price, atm_strike,
+                 total_call_oi, total_put_oi, call_oi_change, put_oi_change,
+                 difference, net_pcr, sentiment, reversal_detected, shrink_streak,
+                 strike_detail)
+            VALUES (NOW(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            """,
+            snapshot["ticker"],
+            expiry,
+            float(snapshot["underlying_price"]),
+            float(snapshot["atm_strike"]),
+            snapshot["total_call_oi"],
+            snapshot["total_put_oi"],
+            snapshot.get("call_oi_change"),
+            snapshot.get("put_oi_change"),
+            snapshot.get("difference"),
+            float(snapshot["net_pcr"]) if snapshot.get("net_pcr") is not None else None,
+            snapshot["sentiment"],
+            snapshot.get("reversal_detected", False),
+            snapshot.get("shrink_streak", 0),
+            json.dumps(snapshot.get("strike_detail"), default=str),
+        )
+
+    async def get_trending_oi_history(
+        self, ticker: str, limit: int = 10, hours: int = 24
+    ) -> list[dict]:
+        """Fetch recent trending OI snapshots for a ticker.
+
+        Returns most recent first, used for computing OI changes and reversals.
+        """
+        rows = await self.pool.fetch(
+            """
+            SELECT timestamp, ticker, expiry, underlying_price, atm_strike,
+                   total_call_oi, total_put_oi, call_oi_change, put_oi_change,
+                   difference, net_pcr, sentiment, reversal_detected, shrink_streak,
+                   strike_detail
+            FROM trending_oi_snapshots
+            WHERE ticker = $1
+              AND timestamp > NOW() - make_interval(hours => $2)
+            ORDER BY timestamp DESC
+            LIMIT $3
+            """,
+            ticker.upper(),
+            hours,
+            limit,
+        )
+        results = []
+        for r in rows:
+            d = dict(r)
+            # Parse JSONB strike_detail
+            if isinstance(d.get("strike_detail"), str):
+                try:
+                    d["strike_detail"] = json.loads(d["strike_detail"])
+                except (json.JSONDecodeError, TypeError):
+                    d["strike_detail"] = []
+            results.append(d)
+        return results
+
+    async def get_trending_oi_latest(self, ticker: str) -> dict | None:
+        """Get the most recent trending OI snapshot for a ticker."""
+        snapshots = await self.get_trending_oi_history(ticker, limit=1)
+        return snapshots[0] if snapshots else None
+
+    async def get_trending_oi_for_dashboard(
+        self, ticker: str, hours: int = 8
+    ) -> list[dict]:
+        """Fetch trending OI time series for dashboard charting.
+
+        Returns chronological order (oldest first) for line chart rendering.
+        """
+        rows = await self.pool.fetch(
+            """
+            SELECT timestamp, total_call_oi, total_put_oi,
+                   call_oi_change, put_oi_change, difference,
+                   net_pcr, sentiment, reversal_detected
+            FROM trending_oi_snapshots
+            WHERE ticker = $1
+              AND timestamp > NOW() - make_interval(hours => $2)
+            ORDER BY timestamp ASC
+            """,
+            ticker.upper(),
+            hours,
+        )
+        return [dict(r) for r in rows]
 
     async def get_research_memory_stats(self) -> dict:
         """Get aggregate stats about the research memory / feedback loop."""

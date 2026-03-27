@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from db.repositories import Database
 
-from .routes import portfolio, positions, research, system
+from .routes import portfolio, positions, research, system, trending
 
 
 @asynccontextmanager
@@ -34,6 +34,7 @@ app.include_router(portfolio.router)
 app.include_router(positions.router)
 app.include_router(research.router)
 app.include_router(system.router)
+app.include_router(trending.router)
 
 
 @app.get("/api/health")

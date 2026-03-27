@@ -483,6 +483,120 @@ class IBClient:
             con_id=ib_contract.conId if ib_contract.conId else None,
         )
 
+    async def get_completed_trades(self, api_only: bool = False) -> list[dict]:
+        """Get completed (filled) orders from IB.
+
+        Returns a list of dicts with trade details. Set api_only=False to
+        include manually placed TWS/Mobile orders (not just API orders).
+        """
+        self._require_connected()
+        trades = await self._ib.reqCompletedOrdersAsync(api_only)
+
+        result = []
+        for trade in trades:
+            c = trade.contract
+            order = trade.order
+            status = trade.orderStatus
+
+            # Only include filled option trades
+            if c.secType != "OPT" or status.status != "Filled":
+                continue
+
+            expiry = None
+            if c.lastTradeDateOrContractMonth:
+                try:
+                    expiry = _dt.datetime.strptime(
+                        c.lastTradeDateOrContractMonth, "%Y%m%d"
+                    ).date()
+                except ValueError:
+                    pass
+
+            commission = Decimal("0")
+            for fill in trade.fills:
+                if fill.commissionReport and fill.commissionReport.commission:
+                    commission += Decimal(str(fill.commissionReport.commission))
+
+            # Determine fill time from fills or log entries
+            filled_at = None
+            if trade.fills:
+                filled_at = trade.fills[-1].time
+            elif trade.log:
+                filled_at = trade.log[-1].time
+
+            result.append({
+                "con_id": c.conId,
+                "symbol": c.symbol,
+                "right": {"C": "call", "P": "put"}.get(c.right),
+                "strike": Decimal(str(c.strike)) if c.strike else None,
+                "expiry": expiry,
+                "action": order.action,  # "BUY" or "SELL"
+                "quantity": int(status.filled),
+                "avg_fill_price": Decimal(str(status.avgFillPrice)),
+                "commission": commission,
+                "perm_id": order.permId,
+                "order_id": order.orderId,
+                "account": order.account,
+                "filled_at": filled_at,
+            })
+
+        return result
+
+    async def get_executions(self, days_back: int = 7) -> list[dict]:
+        """Get execution history from IB going back N days.
+
+        Uses reqExecutions with a time filter. IB typically stores up to
+        7 days of execution history. Returns raw execution + commission data.
+        """
+        self._require_connected()
+        from ib_async import ExecutionFilter
+
+        # IB time format: "yyyyMMdd HH:mm:ss" in UTC
+        since = _dt.datetime.now(_dt.UTC) - _dt.timedelta(days=days_back)
+        time_str = since.strftime("%Y%m%d %H:%M:%S")
+
+        exec_filter = ExecutionFilter(time=time_str, secType="OPT")
+        fills = await self._ib.reqExecutionsAsync(exec_filter)
+
+        result = []
+        for fill in fills:
+            c = fill.contract
+            ex = fill.execution
+            cr = fill.commissionReport
+
+            expiry = None
+            if c.lastTradeDateOrContractMonth:
+                try:
+                    expiry = _dt.datetime.strptime(
+                        c.lastTradeDateOrContractMonth, "%Y%m%d"
+                    ).date()
+                except ValueError:
+                    pass
+
+            commission = Decimal("0")
+            if cr and cr.commission and cr.commission < 1e8:  # IB uses 1e10 for unset
+                commission = Decimal(str(cr.commission))
+
+            result.append({
+                "exec_id": ex.execId,
+                "con_id": c.conId,
+                "symbol": c.symbol,
+                "right": {"C": "call", "P": "put"}.get(c.right),
+                "strike": Decimal(str(c.strike)) if c.strike else None,
+                "expiry": expiry,
+                "action": "BUY" if ex.side == "BOT" else "SELL",
+                "quantity": int(ex.shares),
+                "price": Decimal(str(ex.price)),
+                "avg_price": Decimal(str(ex.avgPrice)),
+                "cum_qty": int(ex.cumQty),
+                "commission": commission,
+                "perm_id": ex.permId,
+                "account": ex.acctNumber,
+                "filled_at": ex.time,
+            })
+
+        logger.info("Fetched %d executions from IB (last %d days)", len(result), days_back)
+        return result
+
     async def cancel_order(self, order_id: int) -> None:
         """Cancel an open order by ID."""
         self._require_connected()

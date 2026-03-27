@@ -33,6 +33,10 @@ class SelectorConfig:
     min_mid_price: Decimal = Decimal("0.10")
     # Maximum bid-ask spread as fraction of mid
     max_spread_pct: float = 0.30
+    # Minimum volume to accept (skipped if both volume and OI are below thresholds)
+    min_volume: int = 10
+    # Minimum open interest to accept
+    min_open_interest: int = 50
 
 
 class ContractSelector:
@@ -157,10 +161,23 @@ class ContractSelector:
                 if quote.bid > 0 and quote.ask > 0 and quote.mid > 0:
                     spread_pct = float((quote.ask - quote.bid) / quote.mid)
                     if spread_pct > self.config.max_spread_pct:
-                        logger.warning(
-                            "Spread %.1f%% > max %.1f%% — proceeding with caution",
+                        logger.info(
+                            "  Spread %.1f%% > max %.1f%% — skipping",
                             spread_pct * 100, self.config.max_spread_pct * 100,
                         )
+                        continue
+
+                # Volume / OI filter
+                if (
+                    quote.volume < self.config.min_volume
+                    and quote.open_interest < self.config.min_open_interest
+                ):
+                    logger.info(
+                        "  Volume %d < %d and OI %d < %d — skipping",
+                        quote.volume, self.config.min_volume,
+                        quote.open_interest, self.config.min_open_interest,
+                    )
+                    continue
 
                 # 8. Build final ContractSpec with real prices
                 entry_low = quote.bid if quote.bid > 0 else quote.mid * Decimal("0.95")

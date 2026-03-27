@@ -13,8 +13,10 @@ whether the information edge is real before capital is deployed.
 
 - Search for signs that this is a crowded trade: popular on FinTwit, covered by
   multiple analysts with the same conclusion, mentioned in recent earnings previews
-- If 3+ sources agree on the same thesis, the "edge" is likely already priced in
-- Consensus that *feels* contrarian is the most dangerous kind
+- NOTE: Consensus direction alone does NOT invalidate edge. Edge can come from
+  timing, vol pricing, flow signals, or catalyst specificity even when direction is consensus
+- Only flag consensus as a problem if the OPTIONS MARKET has already positioned for it
+  (elevated IV, heavy directional OI build, tight spreads indicating market maker confidence)
 
 ### 2. Who is on the other side?
 
@@ -26,10 +28,11 @@ whether the information edge is real before capital is deployed.
 
 ### 3. Why hasn't the market priced this in?
 
-- Markets are efficient most of the time. If the thesis is obvious, it's priced in
-- Valid reasons the market hasn't priced it: timing uncertainty, structural constraints
-  (index inclusion, liquidity), behavioral biases (anchoring, recency)
-- Invalid reasons: "the market is wrong" without specific mechanism
+- Options markets are LESS efficient than equity markets due to: multi-dimensional
+  pricing (strike, expiry, vol surface), liquidity fragmentation, and time decay
+- Valid edge sources the market often underprices: catalyst timing precision,
+  vol mean-reversion after crush, structural flow (hedging, rebalancing), sector lag
+- Invalid edge claims: "the market is wrong" without a specific mechanism for WHY
 
 ### 4. Adverse selection check
 
@@ -40,9 +43,12 @@ whether the information edge is real before capital is deployed.
 ### 5. Score adjustment
 
 Based on your analysis, output the complete Thesis with adjusted scores:
-- If information_edge was overcredited, lower it aggressively (can go to 2-3)
-- If timing_edge is poor (already moved, chasing), lower it
-- If the thesis survives your scrutiny, keep scores near original
+- If you found SPECIFIC evidence that the edge is already priced in (elevated IV,
+  directional OI, tight spreads), lower information_edge by 1-2 points
+- If timing_edge is poor (already moved, chasing), lower it by 1-2 points
+- If the thesis survives your scrutiny, keep scores near original or unchanged
+- Only lower information_edge to 2-3 if you can point to concrete evidence the
+  options market has already fully positioned for this exact thesis
 - Update thesis_text with "[Edge Critic] <your key finding>"
 - Set critic_reasoning to your analysis
 

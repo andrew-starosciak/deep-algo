@@ -136,6 +136,7 @@ class CloseReason(StrEnum):
     THESIS_INVALIDATED = "thesis_invalid"
     REVIEW_CLOSE = "review_close"
     REVIEW_REDUCE = "review_reduce"
+    REVIEW_ROLL = "review_roll"
     REGIME_REDUCE = "regime_reduce"
 
 

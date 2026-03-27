@@ -85,6 +85,75 @@ async def analyze(ticker: str) -> str:
         lines.append(f"  20d avg: {avg_vol_20d:,.0f}")
         lines.append(f"  Ratio: {vol_ratio:.2f}x ({'above' if vol_ratio > 1.0 else 'below'} average)")
 
+        # --- Trend Context (ADX, ATR, trend duration, weekly alignment) ---
+        try:
+            import ta
+
+            # ADX(14) — trend strength
+            adx_indicator = ta.trend.ADXIndicator(
+                high=hist["High"], low=hist["Low"], close=close, window=14
+            )
+            adx_val = adx_indicator.adx().iloc[-1]
+
+            # ATR(14) — volatility sizing
+            atr_indicator = ta.volatility.AverageTrueRange(
+                high=hist["High"], low=hist["Low"], close=close, window=14
+            )
+            atr_val = atr_indicator.average_true_range().iloc[-1]
+            atr_stop = atr_val * 2.0
+
+            # Trend duration — consecutive days above/below 20d MA
+            above_ma20 = close > close.rolling(20).mean()
+            trend_dir = above_ma20.iloc[-1]  # True = above, False = below
+            duration = 0
+            for val in reversed(above_ma20.tolist()):
+                if val == trend_dir:
+                    duration += 1
+                else:
+                    break
+
+            # Weekly MA alignment
+            weekly_trend = "neutral"
+            try:
+                weekly_hist = stock.history(period="1y", interval="1wk")
+                if len(weekly_hist) >= 20:
+                    wk_close = weekly_hist["Close"]
+                    wk_ma10 = wk_close.rolling(10).mean().iloc[-1]
+                    wk_ma20 = wk_close.rolling(20).mean().iloc[-1]
+                    if wk_ma10 > wk_ma20:
+                        weekly_trend = "bullish"
+                    elif wk_ma10 < wk_ma20:
+                        weekly_trend = "bearish"
+            except Exception:
+                pass  # non-critical
+
+            # ADX slope for trend maturity
+            adx_series = adx_indicator.adx().dropna()
+            if len(adx_series) >= 5:
+                adx_slope = adx_series.iloc[-1] - adx_series.iloc[-5]
+            else:
+                adx_slope = 0.0
+
+            if adx_val < 20 or duration < 5:
+                trend_maturity = "early"
+            elif adx_slope < -3 or duration > 60:
+                trend_maturity = "exhausted"
+            else:
+                trend_maturity = "established"
+
+            lines.append(f"\nTrend Context:")
+            lines.append(f"  ADX(14): {adx_val:.1f} ({'strong trend' if adx_val > 25 else 'weak/no trend'})")
+            lines.append(f"  ATR(14): ${atr_val:.2f} ({atr_val / current * 100:.1f}% of price)")
+            lines.append(f"  ATR stop distance: ${atr_stop:.2f} (2x ATR)")
+            trend_side = "above" if trend_dir else "below"
+            lines.append(f"  Trend duration: {duration} days {trend_side} 20d MA")
+            lines.append(f"  Trend maturity: {trend_maturity}")
+            lines.append(f"  Weekly trend: {weekly_trend} (10w vs 20w MA)")
+        except ImportError:
+            pass  # ta library not installed
+        except Exception as e:
+            logger.warning("Trend context failed for %s: %s", ticker, e)
+
         # Sector relative performance
         from research.sectors import TICKER_SECTORS
 
@@ -193,6 +262,14 @@ async def iv_rank(ticker: str) -> str:
                 return "IV Rank: No IV data for ATM option"
 
             current_iv = float(current_iv)
+
+            # yfinance returns 0 IV during premarket/after-hours when options
+            # market is closed. Flag this so downstream consumers know.
+            if current_iv < 0.001:
+                return (
+                    "IV Rank: Options market closed — IV data unavailable "
+                    "(impliedVolatility=0, likely premarket/after-hours)"
+                )
 
         except Exception as e:
             logger.warning("Failed to get current IV for %s: %s", ticker, e)

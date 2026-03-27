@@ -25,6 +25,10 @@ class TechnicalLevels(BaseModel):
     return_20d_pct: float = 0.0
     volume_ratio: float = 1.0
     relative_perf_5d: float = 0.0
+    adx: float = 0.0
+    atr: float = 0.0
+    trend_duration_days: int = 0
+    weekly_trend: Literal["bullish", "bearish", "neutral"] = "neutral"
 
 
 class OptionsFlowSummary(BaseModel):
@@ -64,6 +68,7 @@ class ResearchRequest(BaseModel):
 
     ticker: str
     mode: Literal["premarket", "midday", "postmarket", "weekly_deep_dive"] = "premarket"
+    direction_hint: Optional[Literal["bullish", "bearish"]] = None
 
 
 class ResearchSummary(BaseModel):
@@ -71,6 +76,7 @@ class ResearchSummary(BaseModel):
 
     ticker: str
     timestamp: _dt.datetime
+    direction_hint: Optional[Literal["bullish", "bearish"]] = None
     news_summary: str = ""
     news_items: list[NewsItem] = Field(default_factory=list)
     technicals: TechnicalLevels

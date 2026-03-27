@@ -49,6 +49,162 @@ class FeedbackAggregator:
                 lines.append(f"  - Losers: {row['lose_days']:.1f} days")
             sections.append("\n".join(lines))
 
+    async def compute_dimension_weights(self) -> dict[str, float] | None:
+        """Derive scoring weights from winner vs loser dimension averages.
+
+        Returns normalized weights summing to 1.0 (min 0.05 per dimension)
+        or None if insufficient data.
+        """
+        if not await self._has_enough_data():
+            return None
+
+        row = await self.pool.fetchrow(
+            """
+            SELECT
+                AVG(CASE WHEN outcome_realized_pnl > 0
+                    THEN (scores->>'information_edge')::float END) AS win_info,
+                AVG(CASE WHEN outcome_realized_pnl <= 0
+                    THEN (scores->>'information_edge')::float END) AS lose_info,
+                AVG(CASE WHEN outcome_realized_pnl > 0
+                    THEN (scores->>'volatility_pricing')::float END) AS win_vol,
+                AVG(CASE WHEN outcome_realized_pnl <= 0
+                    THEN (scores->>'volatility_pricing')::float END) AS lose_vol,
+                AVG(CASE WHEN outcome_realized_pnl > 0
+                    THEN (scores->>'technical_alignment')::float END) AS win_tech,
+                AVG(CASE WHEN outcome_realized_pnl <= 0
+                    THEN (scores->>'technical_alignment')::float END) AS lose_tech,
+                AVG(CASE WHEN outcome_realized_pnl > 0
+                    THEN (scores->>'catalyst_clarity')::float END) AS win_catalyst,
+                AVG(CASE WHEN outcome_realized_pnl <= 0
+                    THEN (scores->>'catalyst_clarity')::float END) AS lose_catalyst,
+                AVG(CASE WHEN outcome_realized_pnl > 0
+                    THEN (scores->>'options_positioning')::float END) AS win_options,
+                AVG(CASE WHEN outcome_realized_pnl <= 0
+                    THEN (scores->>'options_positioning')::float END) AS lose_options,
+                AVG(CASE WHEN outcome_realized_pnl > 0
+                    THEN (scores->>'timing_edge')::float END) AS win_timing,
+                AVG(CASE WHEN outcome_realized_pnl <= 0
+                    THEN (scores->>'timing_edge')::float END) AS lose_timing
+            FROM theses
+            WHERE outcome_realized_pnl IS NOT NULL AND scores IS NOT NULL
+            """
+        )
+        if not row or row["win_info"] is None:
+            return None
+
+        dims = {
+            "information_edge": (row["win_info"], row["lose_info"]),
+            "volatility_pricing": (row["win_vol"], row["lose_vol"]),
+            "technical_alignment": (row["win_tech"], row["lose_tech"]),
+            "catalyst_clarity": (row["win_catalyst"], row["lose_catalyst"]),
+            "options_positioning": (row["win_options"], row["lose_options"]),
+            "timing_edge": (row["win_timing"], row["lose_timing"]),
+        }
+
+        # Compute gap = winner_avg - loser_avg (clamp at 0 to avoid negative weights)
+        gaps: dict[str, float] = {}
+        for name, (w, l) in dims.items():
+            if w is not None and l is not None:
+                gaps[name] = max(w - l, 0.0)
+            else:
+                gaps[name] = 0.0
+
+        total_gap = sum(gaps.values())
+        if total_gap < 0.1:
+            return None  # No meaningful differentiation
+
+        min_weight = 0.05
+        n = len(gaps)
+        remaining = 1.0 - min_weight * n
+
+        weights = {}
+        for name, gap in gaps.items():
+            weights[name] = min_weight + (gap / total_gap) * remaining
+
+        return weights
+
+    async def build_calibration_context(self) -> str:
+        """Build markdown section showing which dimensions are predictive vs noise."""
+        if not await self._has_enough_data():
+            return ""
+
+        row = await self.pool.fetchrow(
+            """
+            SELECT
+                AVG(CASE WHEN outcome_realized_pnl > 0
+                    THEN (scores->>'information_edge')::float END) AS win_info,
+                AVG(CASE WHEN outcome_realized_pnl <= 0
+                    THEN (scores->>'information_edge')::float END) AS lose_info,
+                AVG(CASE WHEN outcome_realized_pnl > 0
+                    THEN (scores->>'volatility_pricing')::float END) AS win_vol,
+                AVG(CASE WHEN outcome_realized_pnl <= 0
+                    THEN (scores->>'volatility_pricing')::float END) AS lose_vol,
+                AVG(CASE WHEN outcome_realized_pnl > 0
+                    THEN (scores->>'technical_alignment')::float END) AS win_tech,
+                AVG(CASE WHEN outcome_realized_pnl <= 0
+                    THEN (scores->>'technical_alignment')::float END) AS lose_tech,
+                AVG(CASE WHEN outcome_realized_pnl > 0
+                    THEN (scores->>'catalyst_clarity')::float END) AS win_catalyst,
+                AVG(CASE WHEN outcome_realized_pnl <= 0
+                    THEN (scores->>'catalyst_clarity')::float END) AS lose_catalyst,
+                AVG(CASE WHEN outcome_realized_pnl > 0
+                    THEN (scores->>'options_positioning')::float END) AS win_options,
+                AVG(CASE WHEN outcome_realized_pnl <= 0
+                    THEN (scores->>'options_positioning')::float END) AS lose_options,
+                AVG(CASE WHEN outcome_realized_pnl > 0
+                    THEN (scores->>'timing_edge')::float END) AS win_timing,
+                AVG(CASE WHEN outcome_realized_pnl <= 0
+                    THEN (scores->>'timing_edge')::float END) AS lose_timing
+            FROM theses
+            WHERE outcome_realized_pnl IS NOT NULL AND scores IS NOT NULL
+            """
+        )
+        if not row or row["win_info"] is None:
+            return ""
+
+        dims = [
+            ("Information Edge", row["win_info"], row["lose_info"]),
+            ("Volatility Pricing", row["win_vol"], row["lose_vol"]),
+            ("Technical Alignment", row["win_tech"], row["lose_tech"]),
+            ("Catalyst Clarity", row["win_catalyst"], row["lose_catalyst"]),
+            ("Options Positioning", row["win_options"], row["lose_options"]),
+            ("Timing Edge", row["win_timing"], row["lose_timing"]),
+        ]
+
+        # Sort by gap descending
+        scored = []
+        for name, w, l in dims:
+            if w is not None and l is not None:
+                gap = w - l
+                scored.append((name, w, l, gap))
+        if not scored:
+            return ""
+
+        scored.sort(key=lambda x: x[3], reverse=True)
+
+        lines = [
+            "## Scoring Calibration (from your history)",
+            "",
+            "Dimension predictiveness (winner avg - loser avg):",
+        ]
+        for name, w, l, gap in scored:
+            if gap > 1.0:
+                signal = "HIGHLY PREDICTIVE"
+            elif gap > 0.5:
+                signal = "moderately predictive"
+            elif gap > 0.0:
+                signal = "weakly predictive"
+            else:
+                signal = "NOT predictive (noise)"
+            lines.append(f"  - {name}: gap {gap:+.1f} (winners {w:.1f} vs losers {l:.1f}) — {signal}")
+
+        if scored[0][3] > 0.5:
+            lines.append(f"\n{scored[0][0]} is your most predictive dimension — weight it heavily.")
+        if scored[-1][3] < 0.2:
+            lines.append(f"{scored[-1][0]} shows no predictive power — be skeptical of high scores here.")
+
+        return "\n".join(lines)
+
     async def build_analyst_feedback(self) -> str:
         """Aggregate cross-ticker patterns for the analyst prompt."""
         if not await self._has_enough_data():

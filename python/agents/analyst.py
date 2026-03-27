@@ -36,7 +36,7 @@ class AnalystAgent(BaseAgent):
         if not ticker or not self.db:
             return {"historical_context": "", "system_feedback": "", "agent_reflections": ""}
 
-        ctx: dict[str, str] = {"historical_context": "", "system_feedback": "", "agent_reflections": ""}
+        ctx: dict[str, str] = {"historical_context": "", "system_feedback": "", "agent_reflections": "", "calibration_feedback": ""}
 
         try:
             history = await self.db.get_thesis_history_with_outcomes(ticker, limit=5)
@@ -45,13 +45,14 @@ class AnalystAgent(BaseAgent):
         except Exception:
             logger.debug("Could not fetch thesis history for %s (V016 may not be applied)", ticker)
 
-        # Cross-ticker feedback
+        # Cross-ticker feedback + calibration
         if hasattr(self.db, "pool"):
             try:
                 from db.feedback import FeedbackAggregator
 
                 aggregator = FeedbackAggregator(self.db.pool)
                 ctx["system_feedback"] = await aggregator.build_analyst_feedback()
+                ctx["calibration_feedback"] = await aggregator.build_calibration_context()
             except Exception:
                 logger.debug("Could not fetch system feedback", exc_info=True)
 

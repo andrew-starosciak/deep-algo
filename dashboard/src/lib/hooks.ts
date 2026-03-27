@@ -13,6 +13,7 @@ import type {
   PositionResearch,
   TickerReview,
   AgentReflection,
+  TrendingOIResponse,
 } from "./types";
 
 const REFRESH_MS = 30_000;
@@ -145,6 +146,15 @@ export function useResearchMemory() {
     ...defaults,
     refreshInterval: 60_000,
   });
+}
+
+export function useTrendingOI(ticker: string, hours = 8) {
+  const params = new URLSearchParams({ hours: String(hours) });
+  return useSWR<TrendingOIResponse>(
+    `/api/trending-oi/${ticker}?${params}`,
+    fetcher,
+    { ...defaults, refreshInterval: REFRESH_MS }
+  );
 }
 
 export function useAgentReflections(role?: string) {

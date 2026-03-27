@@ -4,8 +4,24 @@ import { useState } from "react";
 import Card from "@/components/ui/Card";
 import Badge from "@/components/ui/Badge";
 import ScoreGauge from "./ScoreGauge";
+import ResearchContext from "./ResearchContext";
 import { formatDateTime, formatDate } from "@/lib/utils";
 import type { Thesis } from "@/lib/types";
+
+const DEFAULT_WEIGHTS: Record<string, number> = {
+  information_edge: 0.20,
+  volatility_pricing: 0.15,
+  technical_alignment: 0.15,
+  catalyst_clarity: 0.20,
+  options_positioning: 0.15,
+  timing_edge: 0.15,
+};
+
+function isCustomWeights(weights: Record<string, number>): boolean {
+  return Object.entries(DEFAULT_WEIGHTS).some(
+    ([k, v]) => Math.abs((weights[k] ?? v) - v) > 0.005
+  );
+}
 
 interface Props {
   thesis: Thesis;
@@ -50,6 +66,9 @@ export default function ThesisCard({ thesis, expanded: initialExpanded = false }
 
   const isDenied = thesis.status === "filtered" || thesis.status === "rejected";
 
+  // ATR multiple — check scores object (from ThesisScore.atr_multiple serialized into scores JSONB)
+  const atrMultiple = typeof scores?.atr_multiple === "number" ? scores.atr_multiple : 0;
+
   return (
     <Card className={isDenied ? "opacity-70" : undefined}>
       {/* Header — clickable to toggle */}
@@ -90,7 +109,7 @@ export default function ThesisCard({ thesis, expanded: initialExpanded = false }
         {scores &&
           typeof scores === "object" &&
           Object.entries(scores)
-            .filter(([k]) => k !== "overall")
+            .filter(([k]) => k !== "overall" && k !== "weights_used" && k !== "risk_reward_ratio" && k !== "atr_multiple")
             .map(([k, v]) => (
               <ScoreGauge
                 key={k}
@@ -99,6 +118,22 @@ export default function ThesisCard({ thesis, expanded: initialExpanded = false }
               />
             ))}
       </div>
+
+      {/* Custom weights indicator */}
+      {scores?.weights_used && typeof scores.weights_used === "object" && (
+        <div className="text-xs text-text-secondary mb-3">
+          {isCustomWeights(scores.weights_used as Record<string, number>)
+            ? (
+              <span>
+                Custom weights:{" "}
+                {Object.entries(scores.weights_used as Record<string, number>)
+                  .map(([k, v]) => `${k.replace(/_/g, " ")} ${Math.round((v as number) * 100)}%`)
+                  .join(", ")}
+              </span>
+            )
+            : <span className="text-text-secondary/60">Default weights</span>}
+        </div>
+      )}
 
       {/* Thesis text */}
       <p
@@ -129,6 +164,41 @@ export default function ThesisCard({ thesis, expanded: initialExpanded = false }
           <p className="text-xs text-text-secondary">
             {catalyst.description as string}
           </p>
+          {catalyst.expected_move_pct != null && (
+            <div className="flex items-center gap-2 mt-1 text-xs">
+              <span className="text-text-secondary">
+                Expected move: {catalyst.expected_move_pct as number}%
+              </span>
+              {atrMultiple > 0 && (
+                <span
+                  className={
+                    atrMultiple >= 1.5
+                      ? "text-profit font-medium"
+                      : atrMultiple >= 1.0
+                        ? "text-yellow-500"
+                        : "text-loss"
+                  }
+                >
+                  ({atrMultiple.toFixed(1)}x ATR)
+                </span>
+              )}
+            </div>
+          )}
+          {catalyst.expected_move_pct == null && atrMultiple > 0 && (
+            <div className="flex items-center gap-2 mt-1 text-xs">
+              <span
+                className={
+                  atrMultiple >= 1.5
+                    ? "text-profit font-medium"
+                    : atrMultiple >= 1.0
+                      ? "text-yellow-500"
+                      : "text-loss"
+                }
+              >
+                {atrMultiple.toFixed(1)}x ATR
+              </span>
+            </div>
+          )}
         </div>
       )}
 
@@ -167,6 +237,13 @@ export default function ThesisCard({ thesis, expanded: initialExpanded = false }
               </ul>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Research Context */}
+      {expanded && thesis.research_summary?.technicals && (
+        <div className="mt-3">
+          <ResearchContext research={thesis.research_summary} />
         </div>
       )}
 

@@ -49,6 +49,34 @@ export interface PortfolioHistory {
   snapshots: EquitySnapshot[];
 }
 
+export interface ResearchTechnicals {
+  price: number;
+  ma_20: number;
+  ma_50: number;
+  rsi_14: number;
+  adx: number;
+  atr: number;
+  trend_duration_days: number;
+  weekly_trend: "bullish" | "bearish" | "neutral";
+  trend: "bullish" | "bearish" | "neutral";
+  support: number;
+  resistance: number;
+  volume_ratio: number;
+  return_5d_pct: number;
+  return_20d_pct: number;
+}
+
+export interface ResearchSummaryData {
+  technicals?: ResearchTechnicals;
+  options_flow?: {
+    put_call_ratio: number;
+    iv_skew: number;
+    volume_oi_ratio: number;
+  };
+  iv_rank?: number;
+  key_observations?: string[];
+}
+
 export interface Thesis {
   id: number;
   run_id: number;
@@ -56,7 +84,7 @@ export interface Thesis {
   direction: string;
   thesis_text: string;
   catalyst: unknown;
-  scores: Record<string, number> | string;
+  scores: Record<string, number | Record<string, number>> | string;
   supporting_evidence: unknown;
   risks: unknown;
   overall_score: number;
@@ -65,6 +93,7 @@ export interface Thesis {
   status: "approved" | "filtered" | "rejected";
   rejection_reason: string | null;
   created_at: string;
+  research_summary?: ResearchSummaryData | null;
 }
 
 export interface Recommendation {
@@ -176,6 +205,24 @@ export interface AddEvent {
   created_at: string;
   reasoning: string;
   executed_at: string | null;
+}
+
+export interface TrendingOISnapshot {
+  timestamp: string;
+  total_call_oi: number;
+  total_put_oi: number;
+  call_oi_change: number | null;
+  put_oi_change: number | null;
+  difference: number | null;
+  net_pcr: number;
+  sentiment: "bullish" | "bearish" | "neutral";
+  reversal_detected: boolean;
+}
+
+export interface TrendingOIResponse {
+  ticker: string;
+  snapshots: TrendingOISnapshot[];
+  latest: TrendingOISnapshot | null;
 }
 
 export interface ResearchMemoryStats {

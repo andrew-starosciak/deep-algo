@@ -231,6 +231,10 @@ pub struct ClobTimingConfig {
     /// Additionally, when macro trend is BULLISH/BEARISH and 3+ coins are displaced
     /// in the trend direction, those trades override the direction and regime filters.
     pub trend_following: bool,
+    /// Maximum consecutive all-DOWN 5-min windows before suppressing mean-reversion override.
+    /// When the streak reaches this threshold, UP trades during BEARISH macro are blocked.
+    /// Set to 0 to disable the streak guard entirely.
+    pub mean_reversion_max_streak: u32,
 }
 
 impl Default for ClobTimingConfig {
@@ -251,6 +255,7 @@ impl Default for ClobTimingConfig {
             regime_filter: RegimeFilter::None,
             regime_lookback: 4,
             trend_following: false,
+            mean_reversion_max_streak: 4,
         }
     }
 }
@@ -339,6 +344,8 @@ pub struct ClobTimingRunner {
     regime_cache: HashMap<String, MarketRegime>,
     /// Cross-coin macro trend (trend-following mode), refreshed at each window boundary.
     macro_trend: Option<MarketRegime>,
+    /// Consecutive all-DOWN 5-min windows (mean-reversion streak guard).
+    down_streak: u32,
 }
 
 impl ClobTimingRunner {
@@ -371,6 +378,7 @@ impl ClobTimingRunner {
             db_pool,
             regime_cache: HashMap::new(),
             macro_trend: None,
+            down_streak: 0,
         };
 
         (runner, signal_rx, book_source)
@@ -478,9 +486,10 @@ impl ClobTimingRunner {
                             self.refresh_regime_cache().await;
                         }
 
-                        // Refresh macro trend at window boundary (trend-following mode)
+                        // Refresh macro trend and down streak at window boundary (trend-following mode)
                         if self.config.trend_following {
                             self.refresh_macro_trend().await;
+                            self.refresh_down_streak().await;
                         }
 
                         coin_states = states;
@@ -844,6 +853,79 @@ impl ClobTimingRunner {
         self.macro_trend = Some(trend);
     }
 
+    /// Refreshes the consecutive all-DOWN 5-min window streak counter.
+    ///
+    /// Queries the last 10 five-minute settlements and counts how many consecutive
+    /// windows (from most recent backward) had ALL configured coins settle DOWN.
+    /// If even one coin settled UP in a window, the streak resets.
+    async fn refresh_down_streak(&mut self) {
+        if self.config.mean_reversion_max_streak == 0 {
+            self.down_streak = 0;
+            return;
+        }
+
+        let pool = match &self.db_pool {
+            Some(p) => p,
+            None => {
+                self.down_streak = 0;
+                return;
+            }
+        };
+
+        let coin_slugs: Vec<String> = self
+            .config
+            .coins
+            .iter()
+            .map(|c| c.slug_prefix().to_lowercase())
+            .collect();
+        let num_coins = coin_slugs.len() as i64;
+
+        // Always query 5-min settlements for finer-grained streak detection
+        let rows = sqlx::query_as::<_, (i64,)>(
+            "SELECT down_coins FROM ( \
+                 SELECT window_start, \
+                     SUM(CASE WHEN outcome = 'DOWN' THEN 1 ELSE 0 END) as down_coins \
+                 FROM ( \
+                     SELECT DISTINCT ON (window_start, coin) window_start, coin, outcome \
+                     FROM window_settlements \
+                     WHERE coin = ANY($1) AND window_duration_secs = 300 \
+                     ORDER BY window_start DESC, coin, settled_at DESC \
+                 ) sub \
+                 GROUP BY window_start \
+                 ORDER BY window_start DESC \
+                 LIMIT 10 \
+             ) outer_q",
+        )
+        .bind(&coin_slugs)
+        .fetch_all(pool)
+        .await;
+
+        let streak = match rows {
+            Ok(windows) => {
+                let mut count = 0u32;
+                for (down_coins,) in &windows {
+                    if *down_coins >= num_coins {
+                        count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                count
+            }
+            Err(e) => {
+                warn!(error = %e, "Failed to query down streak, defaulting to 0");
+                0
+            }
+        };
+
+        info!(
+            down_streak = streak,
+            max_streak = self.config.mean_reversion_max_streak,
+            "DOWN streak check"
+        );
+        self.down_streak = streak;
+    }
+
     /// Polls for current prices and checks for displacement signals.
     ///
     /// Price source priority: WebSocket book (real-time) → Gamma API (cached fallback).
@@ -987,14 +1069,25 @@ impl ClobTimingRunner {
                 DirectionFilter::UpOnly => direction == Direction::Up,
             };
 
-            // Check if trend-following can rescue a blocked candidate.
-            // Direction matches macro trend → candidate can override direction+regime filters
+            // Check if mean-reversion can rescue a blocked candidate.
+            // UP direction during bearish macro → candidate can override direction+regime filters
             // if enough coins agree (checked in Pass 3).
+            // Suppressed when consecutive all-DOWN streak >= threshold (accelerating downtrend).
             let trend_matches = if self.config.trend_following {
                 let macro_trend = self.macro_trend.unwrap_or(MarketRegime::Neutral);
+                let streak_ok = self.config.mean_reversion_max_streak == 0
+                    || self.down_streak < self.config.mean_reversion_max_streak;
                 match (macro_trend, direction) {
-                    (MarketRegime::Bullish, Direction::Up) => true,
-                    (MarketRegime::Bearish, Direction::Down) => true,
+                    (MarketRegime::Bearish, Direction::Up) if streak_ok => true,
+                    (MarketRegime::Bearish, Direction::Up) => {
+                        info!(
+                            coin = state.coin.slug_prefix(),
+                            down_streak = self.down_streak,
+                            threshold = self.config.mean_reversion_max_streak,
+                            "MEAN-REVERSION OVERRIDE: suppressed by DOWN streak"
+                        );
+                        false
+                    }
                     _ => false,
                 }
             } else {
@@ -1036,7 +1129,7 @@ impl ClobTimingRunner {
                     macro_trend = %self.macro_trend.unwrap_or(MarketRegime::Neutral),
                     direction_allowed,
                     regime_allowed,
-                    "TREND OVERRIDE: candidate rescued by macro trend (pending 3+ coin agreement)"
+                    "MEAN-REVERSION OVERRIDE: candidate rescued by bearish macro trend (pending 3+ coin agreement)"
                 );
                 regime_blocked = false;
                 trend_override = true;
@@ -1216,17 +1309,16 @@ impl ClobTimingRunner {
             candidates
         };
 
-        // ── Pass 3a: trend-following override ──
+        // ── Pass 3a: mean-reversion override ──
         // Validate trend_override candidates: require 3+ coins displaced in the
-        // macro trend direction. If not enough agreement, drop them.
+        // candidate direction (UP during bearish macro). If not enough agreement, drop them.
         let total_coins = self.config.coins.len();
         let survivors: Vec<CoinCandidate> = if survivors.iter().any(|c| c.trend_override) {
             let macro_trend = self.macro_trend.unwrap_or(MarketRegime::Neutral);
-            let trend_direction = match macro_trend {
-                MarketRegime::Bullish => Some(Direction::Up),
-                MarketRegime::Bearish => Some(Direction::Down),
-                MarketRegime::Neutral => None,
-            };
+            let trend_direction = survivors
+                .iter()
+                .find(|c| c.trend_override)
+                .map(|c| c.direction);
 
             if let Some(expected_dir) = trend_direction {
                 // Count coins displaced in the trend direction:
@@ -1249,7 +1341,7 @@ impl ClobTimingRunner {
                         trend_direction = %expected_dir,
                         displaced_coins = total_matching,
                         min_required = min_required,
-                        "TREND OVERRIDE: 3+ coins confirm macro trend — overriding filters"
+                        "MEAN-REVERSION OVERRIDE: 3+ coins confirm reversal — overriding filters"
                     );
                     survivors
                 } else {
@@ -1261,7 +1353,7 @@ impl ClobTimingRunner {
                             macro_trend = %macro_trend,
                             displaced_coins = total_matching,
                             min_required = min_required,
-                            "TREND OVERRIDE: insufficient agreement — dropping"
+                            "MEAN-REVERSION OVERRIDE: insufficient agreement — dropping"
                         );
                     }
                     survivors.into_iter().filter(|c| !c.trend_override).collect()
@@ -1272,7 +1364,7 @@ impl ClobTimingRunner {
                     info!(
                         coin = c.signal.coin,
                         direction = %c.direction,
-                        "TREND OVERRIDE: macro trend is NEUTRAL — dropping"
+                        "MEAN-REVERSION OVERRIDE: macro trend is NEUTRAL — dropping"
                     );
                 }
                 survivors.into_iter().filter(|c| !c.trend_override).collect()

@@ -6,7 +6,7 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 
-from research import edgar, earnings, flow, fred, news, premarket, regime, sectors, technicals
+from research import edgar, earnings, flow, fred, fundamentals, news, premarket, regime, sectors, technicals, trending_oi
 
 logger = logging.getLogger(__name__)
 
@@ -33,8 +33,14 @@ class ResearchPipeline:
             earnings.next_event(ticker),
             fred.macro_snapshot(),
             sectors.ticker_vs_sector(ticker),
+            fundamentals.analyze(ticker),
         ]
-        labels = ["NEWS", "TECHNICALS", "OPTIONS FLOW", "EARNINGS", "MACRO", "SECTOR CONTEXT"]
+        labels = ["NEWS", "TECHNICALS", "OPTIONS FLOW", "EARNINGS", "MACRO", "SECTOR CONTEXT", "FUNDAMENTALS"]
+
+        # Trending OI for premarket and midday (active strikes positioning)
+        if mode in ("premarket", "midday"):
+            tasks.append(trending_oi.analyze(ticker))
+            labels.append("TRENDING OI")
 
         # Add pre-market pricing for morning scans only
         if mode == "premarket":

@@ -20,8 +20,13 @@ class MemoryDatabase:
     def __init__(self):
         self._run_counter = 0
         self._step_counter = 0
+        self._thesis_counter = 0
+        self._rec_counter = 0
         self.workflow_runs: dict[int, dict] = {}
         self.step_logs: list[dict] = []
+        self.theses: dict[int, dict] = {}
+        self.recommendations: dict[int, dict] = {}
+        self.positions: list[dict] = []
 
     async def create_workflow_run(
         self, workflow_id: str, trigger: str, input_data: dict
@@ -119,6 +124,16 @@ class MemoryDatabase:
     async def get_reflection_count(self) -> int:
         return 0
 
+    async def find_position_by_con_id(
+        self, con_id: int, account_type: str | None = None,
+    ) -> dict | None:
+        return None
+
+    async def update_position_timestamps(
+        self, position_id: int, opened_at=None, closed_at=None,
+    ):
+        pass
+
     async def get_thesis_run_id(self, thesis_id: int) -> int | None:
         return None
 
@@ -132,3 +147,44 @@ class MemoryDatabase:
             "tickers_analyzed": 0, "total_recommendations": 0,
             "approved_recommendations": 0, "filled_recommendations": 0,
         }
+
+    async def save_thesis(
+        self, run_id: int, thesis_data: dict,
+        status: str = "active", rejection_reason: str | None = None,
+    ) -> int:
+        self._thesis_counter += 1
+        tid = self._thesis_counter
+        self.theses[tid] = {
+            "id": tid, "run_id": run_id, "data": thesis_data,
+            "status": status, "rejection_reason": rejection_reason,
+        }
+        return tid
+
+    async def save_recommendation(
+        self, thesis_id: int, run_id: int, rec_data: dict,
+    ) -> int:
+        self._rec_counter += 1
+        rid = self._rec_counter
+        self.recommendations[rid] = {
+            "id": rid, "thesis_id": thesis_id, "run_id": run_id,
+            "data": rec_data, "status": "pending_review",
+        }
+        return rid
+
+    async def get_watchlist(self) -> list[dict]:
+        return []
+
+    async def get_open_positions(self, account_type: str | None = None) -> list[dict]:
+        return [p for p in self.positions if p.get("status") == "open"]
+
+    async def get_approved_recommendations(self) -> list[dict]:
+        return [
+            r for r in self.recommendations.values()
+            if r["status"] == "approved"
+        ]
+
+    async def get_pending_recommendations(self) -> list[dict]:
+        return [
+            r for r in self.recommendations.values()
+            if r["status"] == "pending_review"
+        ]

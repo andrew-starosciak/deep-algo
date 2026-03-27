@@ -23,7 +23,7 @@ class PaperClient:
         self._equity = equity
         self._order_counter = 0
 
-    async def connect(self) -> None:
+    async def connect(self, max_retries: int = 1, retry_delay: float = 0.0) -> None:
         logger.info("PaperClient connected (simulated)")
 
     async def disconnect(self) -> None:
@@ -133,6 +133,18 @@ class PaperClient:
             commission=commission,
             filled_at=_dt.datetime.now(_dt.UTC),
         )
+
+    def is_connected(self) -> bool:
+        """Always connected in sim mode."""
+        return True
+
+    async def get_executions(self, days_back: int = 7) -> list[dict]:
+        """No executions in sim mode."""
+        return []
+
+    async def get_completed_trades(self, api_only: bool = False) -> list[dict]:
+        """No completed trades in sim mode."""
+        return []
 
     async def cancel_order(self, order_id: int) -> None:
         logger.info("Paper cancel order %d (no-op)", order_id)

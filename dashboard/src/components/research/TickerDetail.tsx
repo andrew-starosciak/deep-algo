@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useTickerTheses, useTickerReviews, useRecommendations } from "@/lib/hooks";
 import ThesisCard from "./ThesisCard";
 import ReviewCard from "./ReviewCard";
+import TrendingOIPanel from "./TrendingOIPanel";
 import Card from "@/components/ui/Card";
 import Badge from "@/components/ui/Badge";
 import { formatCurrency, formatDate } from "@/lib/utils";
@@ -44,6 +45,9 @@ export default function TickerDetail({ ticker }: Props) {
         <span className="text-text-secondary">/</span>
         <h1 className="text-xl font-bold">{ticker}</h1>
       </div>
+
+      {/* Trending OI Panel — seller positioning */}
+      <TrendingOIPanel ticker={ticker} />
 
       {tickerRecs.length > 0 && (
         <div>

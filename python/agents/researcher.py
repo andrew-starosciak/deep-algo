@@ -42,6 +42,7 @@ SECTION_LABELS = {
     "NEWS": "news",
     "TECHNICALS": "technicals",
     "OPTIONS FLOW": "flow",
+    "TRENDING OI": "flow",
     "EARNINGS": "macro",
     "MACRO": "macro",
     "SECTOR CONTEXT": "macro",
@@ -51,6 +52,7 @@ SECTION_LABELS = {
     "ECONOMIC CALENDAR": "macro",
     "SECTOR ROTATION": "macro",
     "EARNINGS TRANSCRIPT": "news",
+    "FUNDAMENTALS": "macro",
 }
 
 
@@ -130,6 +132,8 @@ class ResearcherAgent(BaseAgent):
         """Execute with parallel specialists, falling back to monolithic on failure."""
         # Reset cache for this execution
         self._raw_data = None
+        # Pass through direction hint if provided
+        self._direction_hint = getattr(input_data, "direction_hint", None)
 
         # Always gather context first
         extra_context = await self.gather_context(input_data)
@@ -192,6 +196,7 @@ class ResearcherAgent(BaseAgent):
         summary = ResearchSummary(
             ticker=ticker,
             timestamp=datetime.now(timezone.utc),
+            direction_hint=getattr(self, "_direction_hint", None),
             news_summary=news_result.news_summary,
             news_items=news_result.news_items,
             technicals=tech.technicals,

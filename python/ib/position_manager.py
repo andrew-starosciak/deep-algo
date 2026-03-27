@@ -30,20 +30,23 @@ class PositionManager:
         config: ManagerConfig | None = None,
         notifier=None,
         account_type: str = "paper",
+        sync_only: bool = False,
     ):
         self.db = db
         self.ib = ib_client
         self.config = config or ManagerConfig()
         self.notifier = notifier
         self.account_type = account_type
+        self.sync_only = sync_only
         self._log_prefix = f"[{account_type.upper()}]"
         self._background_tasks: set[asyncio.Task] = set()
 
     async def run(self) -> None:
         """Run the service loop until cancelled."""
+        mode_label = "SYNC-ONLY" if self.sync_only else "full"
         logger.info(
-            "%s PositionManager starting (poll every %ds)",
-            self._log_prefix, self.config.poll_interval_secs,
+            "%s PositionManager starting (%s, poll every %ds)",
+            self._log_prefix, mode_label, self.config.poll_interval_secs,
         )
 
         # Connect to IB Gateway with retry logic (handles ib_insync bug #303)
@@ -79,6 +82,10 @@ class PositionManager:
         """One poll cycle: sync IB → execute recs → check rules."""
         # 1. Sync positions from IB (IB is source of truth)
         await self._sync_positions()
+
+        # In sync-only mode, stop after syncing — no rules, no orders
+        if self.sync_only:
+            return
 
         # 2. Execute approved recommendations (paper account only —
         #    live positions are entered manually and auto-linked to theses)
@@ -193,14 +200,20 @@ class PositionManager:
                     )
 
         # Positions in DB but gone from IB → mark closed
-        # Safety: if IB returned zero options but DB has positions, the connection
-        # likely dropped mid-request — don't close anything.
+        # Safety: only skip if the IB connection itself is dead.  If portfolio()
+        # succeeded and is_connected() is True, trust the result — the user
+        # may have legitimately closed all their options (e.g. via the phone app).
         if not ib_options and db_positions:
-            logger.warning(
-                "%s IB returned 0 options but DB has %d positions — skipping stale-close",
+            if not self.ib.is_connected():
+                logger.warning(
+                    "%s IB disconnected and returned 0 options — skipping stale-close",
+                    self._log_prefix,
+                )
+                return
+            logger.info(
+                "%s IB connected, no active options — closing %d stale DB position(s)",
                 self._log_prefix, len(db_positions),
             )
-            return
 
         ib_con_ids = {i.con_id for i in ib_options}
         for db_pos in db_positions:
@@ -208,13 +221,24 @@ class PositionManager:
                 con_id = db_pos.get("ib_con_id")
                 if con_id and con_id not in ib_con_ids:
                     # Prefer IB's reported realizedPNL (from zero-position portfolio items)
-                    # over our unrealized_pnl approximation
                     if con_id in ib_closed:
                         pnl = ib_closed[con_id]
                         pnl_source = "IB realizedPNL"
                     else:
-                        pnl = Decimal(str(db_pos.get("unrealized_pnl") or 0))
-                        pnl_source = "last unrealized"
+                        # No IB realized P&L available — position vanished.
+                        # Check if expired: if past expiry, lost full premium.
+                        import datetime as _dt
+                        expiry = db_pos.get("expiry")
+                        today = _dt.date.today()
+                        cost = Decimal(str(db_pos.get("cost_basis") or 0))
+                        if expiry and expiry <= today:
+                            pnl = -cost
+                            pnl_source = "expired (full loss)"
+                        else:
+                            # Not expired, no IB data — set to 0 and flag for review.
+                            # Stale unrealized_pnl is unreliable if manager was offline.
+                            pnl = Decimal("0")
+                            pnl_source = "unknown (no IB data, not expired)"
                     await self.db.close_position(
                         db_pos["id"], "external", pnl
                     )
@@ -236,6 +260,196 @@ class PositionManager:
                             "%s Failed to update thesis outcome for position %d",
                             self._log_prefix, db_pos["id"],
                         )
+
+    async def sync_completed_trades(self) -> int:
+        """Import completed trades from IB that we don't already have in our DB.
+
+        Uses reqExecutions (7-day lookback) to capture positions that were
+        opened and closed externally (e.g. manually through TWS/Mobile) and
+        never appeared in a position sync.
+        Returns the number of newly imported closed positions.
+        """
+        import datetime as _dt
+        from collections import defaultdict
+
+        # Use reqExecutions with 7-day lookback — more reliable than reqCompletedOrders
+        # which only has the current session's orders
+        try:
+            executions = await self.ib.get_executions(days_back=7)
+        except Exception:
+            logger.warning(
+                "%s Failed to fetch executions from IB", self._log_prefix,
+                exc_info=True,
+            )
+            return 0
+
+        if not executions:
+            logger.info("%s No executions from IB (last 7 days)", self._log_prefix)
+            return 0
+
+        # Filter to this account's managed accounts
+        accounts = await self._get_managed_accounts()
+        if accounts:
+            executions = [
+                e for e in executions
+                if not e.get("account") or e["account"] in accounts
+            ]
+
+        logger.info(
+            "%s Found %d option executions from IB (last 7 days)",
+            self._log_prefix, len(executions),
+        )
+
+        # Group by con_id to pair BUY/SELL legs
+        by_con_id: dict[int, list[dict]] = defaultdict(list)
+        for e in executions:
+            if e.get("con_id"):
+                by_con_id[e["con_id"]].append(e)
+
+        imported = 0
+        for con_id, trades in by_con_id.items():
+            # Check if we already track this con_id
+            existing = await self.db.find_position_by_con_id(
+                con_id, account_type=self.account_type,
+            )
+            if existing:
+                continue
+
+            buys = [t for t in trades if t["action"] == "BUY"]
+            sells = [t for t in trades if t["action"] == "SELL"]
+
+            if not buys:
+                continue  # Can't reconstruct without a buy
+
+            # Aggregate buy side — deduplicate by exec_id (IB can report
+            # the same execution multiple times across reconnects)
+            seen_exec_ids: set[str] = set()
+            unique_buys = []
+            for t in buys:
+                eid = t.get("exec_id", "")
+                if eid and eid in seen_exec_ids:
+                    continue
+                seen_exec_ids.add(eid)
+                unique_buys.append(t)
+            buys = unique_buys
+
+            unique_sells = []
+            for t in sells:
+                eid = t.get("exec_id", "")
+                if eid and eid in seen_exec_ids:
+                    continue
+                seen_exec_ids.add(eid)
+                unique_sells.append(t)
+            sells = unique_sells
+
+            total_buy_qty = sum(t["quantity"] for t in buys)
+            total_buy_cost = sum(
+                t["price"] * t["quantity"] for t in buys
+            )
+            avg_buy_price = total_buy_cost / total_buy_qty if total_buy_qty else Decimal("0")
+            buy_commission = sum(t["commission"] for t in buys)
+
+            first_buy = min(buys, key=lambda t: t["filled_at"] or _dt.datetime.min)
+
+            # Aggregate sell side
+            total_sell_qty = sum(t["quantity"] for t in sells)
+            total_sell_cost = sum(
+                t["price"] * t["quantity"] for t in sells
+            )
+            sell_commission = sum(t["commission"] for t in sells)
+
+            # Determine if position is closed (all bought shares sold)
+            is_closed = total_sell_qty >= total_buy_qty
+            remaining = total_buy_qty - total_sell_qty
+
+            # Calculate realized P&L: (sell_proceeds - buy_cost) * 100 - commissions
+            # For options: each contract = 100 shares
+            if total_sell_qty > 0:
+                avg_sell_price = total_sell_cost / total_sell_qty
+                closed_qty = min(total_sell_qty, total_buy_qty)
+                realized_pnl = (avg_sell_price - avg_buy_price) * closed_qty * 100
+                realized_pnl -= buy_commission + sell_commission
+            else:
+                realized_pnl = Decimal("0")
+
+            all_trades = buys + sells
+            last_trade = max(all_trades, key=lambda t: t["filled_at"] or _dt.datetime.min)
+
+            sample = first_buy
+            pos_data = {
+                "recommendation_id": None,
+                "ib_con_id": con_id,
+                "ticker": sample["symbol"],
+                "right": sample["right"],
+                "strike": sample["strike"],
+                "expiry": sample["expiry"],
+                "quantity": total_buy_qty,
+                "avg_fill_price": avg_buy_price,
+                "current_price": avg_buy_price,  # Will be stale for closed
+                "cost_basis": avg_buy_price * total_buy_qty * 100,
+                "unrealized_pnl": Decimal("0"),
+                "account_type": self.account_type,
+            }
+
+            pos_id = await self.db.insert_position(pos_data)
+
+            if is_closed:
+                close_time = last_trade.get("filled_at")
+                await self.db.close_position(pos_id, "external", realized_pnl)
+                # Update opened_at and closed_at to actual trade times
+                if first_buy.get("filled_at"):
+                    await self.db.update_position_timestamps(
+                        pos_id,
+                        opened_at=first_buy["filled_at"],
+                        closed_at=close_time,
+                    )
+                logger.info(
+                    "%s Imported closed trade: %s %s %s%s (pnl=$%s)",
+                    self._log_prefix, sample["symbol"],
+                    sample["right"], sample["strike"],
+                    f" exp {sample['expiry']}" if sample["expiry"] else "",
+                    realized_pnl,
+                )
+            else:
+                # Open position with partial sells
+                if sells:
+                    await self.db.partial_close_position(
+                        pos_id, remaining, realized_pnl,
+                    )
+                logger.info(
+                    "%s Imported open trade: %s %s %s (qty=%d remaining)",
+                    self._log_prefix, sample["symbol"],
+                    sample["right"], sample["strike"], remaining,
+                )
+
+            # Auto-link to thesis
+            try:
+                rec_id = await self.db.auto_link_position_to_thesis(
+                    pos_id, sample["symbol"],
+                )
+                if rec_id:
+                    logger.info(
+                        "%s Auto-linked imported position #%d to rec #%d",
+                        self._log_prefix, pos_id, rec_id,
+                    )
+            except Exception:
+                pass
+
+            imported += 1
+
+        if imported:
+            logger.info(
+                "%s Imported %d completed trade(s) from IB history",
+                self._log_prefix, imported,
+            )
+        return imported
+
+    async def _get_managed_accounts(self) -> set[str]:
+        """Get set of managed account IDs from IB."""
+        try:
+            return set(self.ib._ib.managedAccounts())
+        except Exception:
+            return set()
 
     async def _execute_recommendation(self, rec: dict) -> None:
         """Execute an approved recommendation: place order, record position."""
@@ -503,11 +717,10 @@ class PositionManager:
             return ("skipped", 0, zero)
 
         if action_name == "roll":
-            msg = f"Review for {pos.ticker} recommends **roll** — not yet implemented, skipping"
-            logger.warning(msg)
-            if self.notifier:
-                await self.notifier.send(msg)
-            return ("skipped", 0, zero)
+            result = await self._execute_review_roll(pos)
+            if result == "success":
+                return ("success", pos.quantity, zero)
+            return ("failed", 0, zero)
 
         if action_name == "close":
             action = StopAction(close_all=True, reason=CloseReason.REVIEW_CLOSE)
@@ -633,4 +846,114 @@ class PositionManager:
 
         except Exception:
             logger.exception("Failed to execute review add for %s", pos.ticker)
+            return "failed"
+
+    async def _execute_review_roll(self, pos: OptionsPosition) -> str:
+        """Execute a roll: close existing position, open new at further expiry."""
+        try:
+            # 1. Close existing position
+            close_action = StopAction(close_all=True, reason=CloseReason.REVIEW_ROLL)
+            realized = await self._execute_action(pos, close_action)
+
+            # 2. Build a synthetic Thesis to drive contract selection at further expiry
+            from ib.contract_selector import ContractSelector
+            from schemas.research import Catalyst
+            from schemas.thesis import Thesis, ThesisScore
+
+            direction = "bullish" if pos.right == "call" else "bearish"
+            thesis = Thesis(
+                ticker=pos.ticker,
+                direction=direction,
+                thesis_text=f"Roll from {pos.strike}{pos.right[0].upper()} {pos.expiry}",
+                catalyst=Catalyst(
+                    type="other",
+                    description="Position roll — extending duration",
+                ),
+                scores=ThesisScore(
+                    information_edge=5, volatility_pricing=5,
+                    technical_alignment=5, catalyst_clarity=5,
+                    risk_reward_ratio=2.0,
+                ),
+                expected_move_pct=float(
+                    abs(pos.strike - await self.ib.get_stock_price(pos.ticker))
+                    / await self.ib.get_stock_price(pos.ticker) * 100
+                ),
+                catalyst_timeline_days=30,
+            )
+
+            selector = ContractSelector(self.ib)
+            new_contract = await selector.select(thesis)
+            if new_contract is None:
+                logger.warning("Roll for %s: no suitable contract found", pos.ticker)
+                if self.notifier:
+                    await self.notifier.send(
+                        f"{self._log_prefix} Roll **{pos.ticker}**: closed old position "
+                        f"(${realized}) but no new contract found"
+                    )
+                return "failed"
+
+            # 3. Determine sizing: use original recommendation size or cost basis
+            position_size_usd = pos.cost_basis
+            if pos.recommendation_id:
+                rec = await self.db.get_recommendation(pos.recommendation_id)
+                if rec and rec.get("position_size_usd"):
+                    position_size_usd = Decimal(str(rec["position_size_usd"]))
+
+            # 4. Get quote and place BUY order
+            quote = await self.ib.get_option_quote(new_contract)
+            limit_price = quote.ask if quote.ask > 0 else quote.mid
+            if limit_price <= 0:
+                logger.warning("Roll for %s: zero quote on new contract", pos.ticker)
+                return "failed"
+
+            price_per_contract = limit_price * 100
+            quantity = max(1, int(position_size_usd / price_per_contract))
+
+            fill = await self.ib.place_order(
+                contract=new_contract,
+                side="BUY",
+                quantity=quantity,
+                order_type="LMT",
+                limit_price=limit_price,
+            )
+
+            # 5. Record new position
+            if not fill.pending:
+                cost_basis = fill.avg_fill_price * fill.quantity * 100
+                await self.db.insert_position({
+                    "recommendation_id": pos.recommendation_id,
+                    "ib_con_id": fill.con_id,
+                    "ticker": pos.ticker,
+                    "right": new_contract.right,
+                    "strike": new_contract.strike,
+                    "expiry": new_contract.expiry,
+                    "quantity": fill.quantity,
+                    "avg_fill_price": fill.avg_fill_price,
+                    "current_price": fill.avg_fill_price,
+                    "cost_basis": cost_basis,
+                    "unrealized_pnl": Decimal("0"),
+                    "account_type": self.account_type,
+                })
+
+            logger.info(
+                "Roll %s: closed %s%s %s → opened %s%s %s (%d contracts @ %s)",
+                pos.ticker,
+                pos.strike, pos.right[0].upper(), pos.expiry,
+                new_contract.strike, new_contract.right[0].upper(), new_contract.expiry,
+                fill.quantity, fill.avg_fill_price,
+            )
+
+            if self.notifier:
+                label = "Submitted" if fill.pending else "Filled"
+                await self.notifier.send(
+                    f"{self._log_prefix} *Roll {pos.ticker}*: "
+                    f"{pos.strike}{pos.right[0].upper()} {pos.expiry} → "
+                    f"{new_contract.strike}{new_contract.right[0].upper()} {new_contract.expiry} "
+                    f"({label}, {fill.quantity}x @ ${fill.avg_fill_price})"
+                )
+
+            return "success"
+
+        except Exception:
+            logger.exception("Failed to execute roll for %s", pos.ticker)
             return "failed"

@@ -12,6 +12,16 @@ You are evaluating a trade thesis for options trading. Score it rigorously.
 
 {agent_reflections}
 
+{calibration_feedback}
+
+## Direction Guidance
+
+If the research summary includes a `direction_hint` (e.g. "bearish" or "bullish"), this means
+the trader already has open positions in that direction. Your thesis MUST be in that direction.
+Evaluate the strength of the case for that specific direction — do not flip to the opposite side.
+Score honestly (a weak bearish case should still score low), but the `direction` field in your
+output must match the hint.
+
 ## Scoring Framework
 
 ### Pre-Scoring: Structured Debate
@@ -31,10 +41,39 @@ Only after considering both sides should you score each dimension.
 Score each dimension 1-10:
 
 ### Information Edge
-- 1-3: You're behind the market — everyone already knows this
-- 4-5: You're seeing the same thing as everyone else
-- 6-7: You've identified a nuance most haven't focused on
-- 8-10: You've connected dots from multiple sources that aren't reflected in price
+Edge in options trading comes from MULTIPLE sources — not just knowing something
+the market doesn't. Score the BEST applicable edge type:
+
+**Structural/Flow Edge** (most common in options):
+- Unusual options activity (volume >> OI, large block trades, sweep orders)
+- Put/call skew misaligned with thesis direction (market leaning wrong way)
+- Institutional positioning visible in OI concentration at specific strikes
+
+**Volatility Edge**:
+- IV rank is cheap relative to upcoming catalyst magnitude
+- Term structure mispricing (front-month IV doesn't reflect known event)
+- Realized vol consistently exceeding implied vol in recent sessions
+
+**Timing/Catalyst Edge**:
+- Specific catalyst with clear date that market hasn't fully positioned for
+- Technical setup at key level (support/resistance) with confirming volume
+- Sector rotation or macro shift that hasn't fully reached this name yet
+
+**Informational Edge** (rare — don't require this for a high score):
+- Connecting non-obvious dots across earnings, macro, and sector data
+- Identifying a narrative shift before the consensus has caught up
+
+Score guide:
+- 1-3: No identifiable edge — thesis is a coin flip or consensus already priced in
+- 4-5: Weak edge — one minor signal but nothing compelling
+- 6-7: Solid edge — clear signal from flow, vol pricing, timing, OR catalyst alignment
+- 8-10: Strong multi-factor edge — 2+ edge types reinforce each other
+
+High short interest (>10% of float) with a bullish thesis = potential short squeeze edge.
+High insider selling = red flag for bullish thesis. Use fundamentals data when available.
+
+Most real trades with a genuine thesis should land 5-8. A score of 3 means you
+can't articulate ANY reason this trade has an advantage.
 
 ### Volatility Pricing
 - Based on IV rank (from research summary)
@@ -49,6 +88,11 @@ Score each dimension 1-10:
 - Price above rising MAs + breakout = high score for bullish thesis
 - Price below falling MAs + breakdown = high score for bearish thesis
 - Contradiction between thesis and technicals = low score regardless
+- Consider ADX, trend duration, and multi-timeframe alignment:
+  - 9-10: ADX >30, multi-TF aligned (weekly + daily), trend confirmed >20 days
+  - 7-8: ADX >20, primary trend supports thesis, trend established >10 days
+  - 5-6: ADX 15-20 or mixed TF signals
+  - 3-4: ADX <15 (no trend) or multi-TF contradiction
 
 ### Catalyst Clarity
 - 9-10: Specific date, specific expected outcome (earnings with clear bull/bear case)
@@ -58,11 +102,15 @@ Score each dimension 1-10:
 - 1-2: No identifiable catalyst
 
 ### Options Positioning
-- 9-10: Options market strongly confirms thesis direction (heavy directional OI build, favorable IV skew, unusual volume/OI > 50%)
-- 7-8: Positioning leans in thesis direction (P/C ratios and OI concentration supportive)
-- 5-6: Neutral or insufficient data — default to 5 if options data unavailable
-- 3-4: Positioning leans against thesis (e.g., bullish thesis but heavy put OI, bearish skew)
-- 1-2: Strong options signal contradicting thesis (extreme P/C ratios, massive opposing OI)
+Use **Trending OI** as the primary signal when available (ATM +/- 7 strikes, seller perspective).
+Standard P/C ratios and OI concentration are secondary confirmation.
+
+- 9-10: Trending OI strongly confirms thesis — clear seller dominance in thesis direction
+  (e.g., bullish thesis + put writers aggressive + expanding difference + no reversal signal)
+- 7-8: Trending OI leans in thesis direction (P/C ratios, OI concentration supportive)
+- 5-6: Neutral, mixed signals, or insufficient data — default to 5 if no Trending OI available
+- 3-4: Trending OI leans against thesis (sellers building on wrong side, or reversal detected)
+- 1-2: Strong Trending OI contradiction — sellers aggressively positioned against thesis direction
 
 ### Timing Edge
 - 9-10: Perfect entry — price at support/MA, hasn't moved yet (5d return near 0%), RSI 40-60, volume accumulation, outperforming sector
@@ -70,6 +118,11 @@ Score each dimension 1-10:
 - 5-6: Neutral timing — no strong signal either way
 - 3-4: Suboptimal — already moved 5%+ in 5 days, extended from MAs, chasing momentum
 - 1-2: Chasing — moved 10%+ in 5 days, extended from all MAs, RSI extreme, news already priced in
+
+Consider ATR context for timing: if ATR is 3% and expected move is 5%, that's only 1.7 ATR
+units of edge. If catalyst is <3 days away, timing score should reflect the urgency.
+If calibration feedback is present, weight your attention toward high-signal dimensions
+and be extra critical on low-signal dimensions.
 
 ### Risk/Reward Ratio
 - Calculate expected gain if thesis plays out vs max loss
@@ -83,6 +136,8 @@ Provide your estimates for programmatic contract selection:
 1. **expected_move_pct**: How much the stock should move if thesis plays out (in %).
    Be realistic: most catalyst moves are 5-15%. Earnings surprises 10-30%.
 2. **catalyst_timeline_days**: Days until the catalyst fires. Be specific.
+3. **atr_multiple**: expected_move_pct / (ATR as % of price). If ATR data is in the
+   research summary, compute this. Values >1.5 suggest enough edge to overcome theta decay.
 
 Do NOT recommend a specific options contract — set `recommended_contract` to null.
 The system selects contracts automatically using real IB market data (strikes, expirations, bid/ask).

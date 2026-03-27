@@ -85,8 +85,11 @@ DUMPS_DIR="$PROJECT_ROOT/data/aws-dumps"
 # Format: NAME|PID_FILE|LOG_FILE|PROCESS_PATTERN|CLI_CMD|DEFAULT_ARGS
 declare -A SERVICES
 SERVICES[collector]="collector|/tmp/collector.pid|/tmp/collector.log|algo-trade collect-signals|collect-signals|--duration 365d --coins btc,eth,sol,xrp --sources all --signals --durations 5m,15m"
-# Previous exclude-hours for weekdays: 3,4,5,6,9,12,13,14,23
-SERVICES[timing]="clob-timing|/tmp/clob-timing.pid|/tmp/clob-timing.log|algo-trade clob-timing|clob-timing|--market-duration 15m --mode live --duration 24h --coins btc,eth,sol,xrp --min-displacement 0.20 --observation-end 180 --bet-size 10 --use-fak --exclude-hours 1,3,5,6,9,12,13,14,15,23 --max-position 100 --max-trades-per-window 4 --require-agreement --direction-filter down-only --regime-filter non-bearish --trend-following --regime-mult-bullish 2.0 --verbose --persist"
+# --trend-following = mean-reversion override: when macro is BEARISH and 3+ coins show UP displacement,
+# override the down-only filter to take UP trades as mean-reversion plays (93% win rate historically)
+# --min-displacement 0.24: below 0.24 the 10% taker fee eats the edge (win/loss asymmetry flips at 0.24)
+# Excluded hours: 1,3,5,6,7,9,12,13,14,15,23 (hours 2,19 restored — profitable at >=0.24 displacement)
+SERVICES[timing]="clob-timing|/tmp/clob-timing.pid|/tmp/clob-timing.log|algo-trade clob-timing|clob-timing|--market-duration 15m --mode live --duration 24h --coins btc,eth,sol,xrp --min-displacement 0.24 --observation-end 180 --bet-size 10 --use-fak --max-position 100 --max-trades-per-window 4 --require-agreement --direction-filter down-only --regime-filter non-bearish --trend-following --regime-mult-bullish 2.0 --exclude-hours 1,3,5,6,7,9,12,13,14,15,23 --verbose --persist"
 SERVICES[timing-5m]="clob-timing-5m|/tmp/clob-timing-5m.pid|/tmp/clob-timing-5m.log|algo-trade clob-timing --market-duration 5m|clob-timing|--market-duration 5m --mode live --duration 24h --coins eth,sol,xrp --min-displacement 0.05 --bet-size 5 --observation-delay 60 --observation-end 150 --exclude-hours 2,7,10 --max-entry-price 0.75 --max-position 20 --max-trades-per-window 4 --verbose --persist"
 SERVICES[cross-market]="cross-market-auto|/tmp/cross_market_auto.pid|/tmp/cross_market_auto.log|algo-trade cross-market-auto|cross-market-auto|--mode paper --duration 1h --pair all --persist --verbose"
 SERVICES[directional]="directional|/tmp/directional.pid|/tmp/directional.log|algo-trade directional-auto|directional-auto|--mode paper --duration 1h --coins btc,eth,sol,xrp --persist"
